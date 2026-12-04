@@ -16,7 +16,8 @@ test("the binding command explains account linking and secure server configurati
   const reply = await replyFor(parseCommand("推栏绑定"));
   assert.match(reply.text, /官方「推栏」App/);
   assert.match(reply.text, /绑定角色 梦江南 角色名/);
-  assert.match(reply.text, /configure\.sh --jx3/);
+  assert.match(reply.text, /维护者在运行环境配置凭据/);
+  assert.match(reply.text, /请勿在 QQ 对话中发送凭据/);
   assert.match(reply.text, /没有推栏扫码授权入口/);
 });
 

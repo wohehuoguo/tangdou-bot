@@ -32,5 +32,10 @@ save_credential JX3API_TOKEN "JX3API Token（在线、招募 LV.1，属性、装
 save_credential JX3API_TICKET "推栏 Ticket"
 
 if (( qq_settings_saved )); then
-  systemctl --user restart tangdou-jx3.service
+  restart_hook="$runtime_dir/restart-service"
+  if [[ -x $restart_hook ]]; then
+    "$restart_hook"
+  else
+    printf '%s\n' '已保存 QQ 配置。若机器人正在运行，请重启后加载新配置。'
+  fi
 fi

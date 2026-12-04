@@ -28,6 +28,8 @@ unset QQBOT_APP_SECRET
 
 `QQBOT_APP_ID` 和 `QQBOT_APP_SECRET` 优先从环境变量读取，也可以分别放到运行机的 `.runtime/QQBOT_APP_ID` 和 `.runtime/QQBOT_APP_SECRET`，文件只允许服务账号读取。SDK 负责请求和刷新 QQ 的 `access_token`，进程继续使用配置好的 AppSecret。`JX3API_TOKEN` 和 `JX3API_TICKET` 用于部分游戏查询，接通 QQ 和测试 `功能列表` 不需要它们。[QQ 访问凭证](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/access-token.html) · [SDK 使用指南](https://github.com/tencent-connect/qqbot-nodejs/blob/main/USAGE.md)
 
+也可以在运行机的项目目录执行 `bash configure.sh`，按提示保存凭据。只更新游戏接口凭据时加 `--jx3`。如果部署需要在修改 QQ 配置后自动重启，可在本机配置一个仅服务账号可写的可执行文件 `.runtime/restart-service`。维护者可以用同样的方式设置 `.runtime/configure-local`，由 `zsh configure.zsh` 优先调用，以适配自己的部署流程。
+
 使用现有生产账号联调时，复用已经运行的服务或换测试机器人。每个实例都可能接收消息并运行订阅轮询，同时启动两个实例容易产生重复回复或提醒。
 
 ## 3. 确认收发消息
@@ -58,9 +60,4 @@ unset QQBOT_APP_SECRET
 | 菜单正常，马场或行情报超时 | 按具体业务查询处理上游超时。保留日志里的数据源和时间，使用 `功能列表` 继续核对 QQ 链路。 |
 | 查询有回复，订阅没有通知 | 确认 `订阅列表` 有该条目、提醒条件已满足，并核对 QQ 对主动消息的限制和最近一轮轮询日志。 |
 
-已有的开发机部署可用下面的命令只读查看服务。向用户同步时说明查到了哪一步，凭据值与群成员标识留在运行机。
-
-```bash
-systemctl --user is-active tangdou-jx3.service
-journalctl --user -u tangdou-jx3.service --since '15 minutes ago' --no-pager
-```
+使用部署环境的进程管理器查看状态和最近的日志。向用户同步时说明查到了哪一步，凭据值与群成员标识留在运行机。

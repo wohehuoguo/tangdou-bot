@@ -5,7 +5,7 @@ export const pushBindingHelp = [
   "1. 打开官方「推栏」App，登录西山居通行证，在「我的」里绑定剑网3账号并确认角色。",
   "2. 在糖豆包发「绑定角色 梦江南 角色名」，就能保存常查的角色。",
   "3. 真实在线查询需要维护者配置 JX3API LV.1 Token 和已授权的推栏 Ticket。糖豆包目前还没有推栏扫码授权入口。",
-  "4. 已持有凭据的维护者，可在开发机运行 bash ~/.local/share/tangdou-jx3/configure.sh --jx3，按提示填入。请把凭据留在终端。",
+  "4. 请联系机器人维护者在运行环境配置凭据。请勿在 QQ 对话中发送凭据。",
 ].join("\n");
 
 export function roleProviderHint(command, problem, { level = 2, ticket = false } = {}) {
