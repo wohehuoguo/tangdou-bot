@@ -1,0 +1,21 @@
+{
+  "name": "tangdou-jx3-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node index.mjs",
+    "test": "node --test",
+    "query": "node query.mjs"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "1.2.1",
+    "@tencent-connect/qqbot-nodejs": "1.0.6",
+    "@tesseract.js-data/chi_sim": "1.0.0",
+    "image-size": "2.3.0",
+    "tesseract.js": "7.0.0"
+  }
+}

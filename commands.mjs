@@ -1,0 +1,222 @@
+import { appearance, auction, auctionDetail, auctionPageSize, queryErrorReply, roleOnline, serverStatus } from "./game.mjs";
+import { addAppearanceOptions, addAppearancePriceDetails, appearanceFeatures, canonicalServer, channelSettings, effectiveName, rememberTrade, roleBindings, tradeRank } from "./features.mjs";
+import { marketCommand, subscriptions } from "./activities.mjs";
+import { teamCommands, teams } from "./teams.mjs";
+import { adventureGuide, daily, goldPrice, protectedGameQuery, resolveServer } from "./upstream.mjs";
+import { aliasKey, chatState } from "./state.mjs";
+import { credential, pushBindingHelp } from "./config.mjs";
+import { equipmentPanel, equipmentType, gameRecruitment, roleCard } from "./roles.mjs";
+import { horseQuery, horseTopic } from "./horses.mjs";
+import { functionMenu } from "./menu.mjs";
+
+const usage = [
+  "【糖豆包 · 剑网3查询】",
+  "交易行 双梦 五行石 · 交易行走势 双梦 五行石（六级） · 发序号看详情",
+  "外观 狐金 · 外观比价 狐金 六红 · 外观走势 狐金",
+  "外观识别（同条消息附带可读名称的截图）· 提交外观别名 简称 全名",
+  "开服 双梦 · 全区开服 · 设置默认区服 双梦 · 服务器别名",
+  "在线 双梦 角色名或ID · 绑定推栏 · 绑定角色 双梦 角色名 · 批量在线",
+  "属性 双梦 角色名或ID · 装备 双梦 角色名或ID PVE · 名片 双梦 角色名或ID",
+  "金价 双梦 · 奇遇 白日梦 · 日常 · PVP · PVE",
+  "万宝楼 纯阳 1000 · 蹲号 纯阳 1000 · 订阅开服 双梦 · 订阅列表",
+  "订阅外观 狐金 20000元 · 订阅交易行 双梦 五行石（六级） 600金",
+  "抓马 双梦 · 全服抓马 的卢 1 · 订阅 抓马 · 订阅 的卢 · 退订 抓马",
+  "招募 双梦 洛阳之战 · 开团 周六大战 · 报名 奶秀 角色名 · 团队助手",
+].join("\n");
+const onlineUsage = "请发「在线 梦江南 角色名」，角色名也可换成游戏角色 ID。设置默认区服后，可只发「在线 角色名」。";
+const roleQueries = new Map([
+  ["属性", (server, name, mode) => equipmentPanel("属性", server, name, mode)],
+  ["装备", (server, name, mode) => equipmentPanel("装备", server, name, mode)],
+  ["名片", roleCard],
+]);
+const recruitLabels = new Map([["本服", 1], ["跨服", 2], ["全部", 3]]);
+const recruitUsage = "请发「招募 梦江南 洛阳之战」，可省略关键词。设置默认区服后可发「招募 洛阳之战」。也可以加「本服」或「跨服」。";
+const queries = new Map([
+  ["交易行", auction], ["交易行价格", auction], ["交易行详细", auctionDetail],
+  ["交易行走势", auctionDetail],
+  ["外观", appearance], ["外观价格", appearance], ["物价", appearance], ["物价v2", appearance],
+  ["角色在线", roleOnline], ["在线", roleOnline], ["在线状态", roleOnline],
+  ["开服", serverStatus], ["全区开服", serverStatus],
+]);
+const shorthand = new Map([
+  ["功能", "功能列表"], ["菜单", "功能列表"], ["功能菜单", "功能列表"],
+  ["设置默认区服", "默认区服"], ["设置默认服务器", "默认区服"], ["默认服务器", "默认区服"],
+  ["区服别名", "服务器别名"], ["设置区服别名", "服务器别名"], ["设置服务器别名", "服务器别名"],
+  ["外观别名", "提交外观别名"], ["外观对比", "外观比价"], ["万宝楼蹲号", "蹲号"],
+  ["订阅", "订阅外观"], ["订阅物价", "订阅外观"],
+  ["刷马", "抓马"], ["马场", "抓马"], ["全服马场", "全服抓马"], ["订阅过滤", "设置订阅过滤"],
+  ["开团列表", "团列表"], ["团队列表", "团列表"], ["奇遇百科", "奇遇"],
+  ["团队创建", "开团"], ["团队报名", "报名"], ["团队退出", "取消报名"],
+  ["团队预留", "留坑"], ["移动", "团队移动"], ["团队明细", "我的团队"],
+  ["团队", "看团"], ["团队详细", "看团"], ["团队详情", "看团"], ["查看团队", "看团"],
+  ["心法统计", "团队统计"], ["团队心法统计", "团队统计"],
+  ["开启记住配置", "记住配置"], ["取消记住配置", "关闭记住配置"],
+  ["属性v3", "属性"], ["属性V3", "属性"], ["装备属性", "属性"], ["角色名片", "名片"], ["推栏绑定", "绑定推栏"],
+  ["团队招募", "招募"], ["团牌", "招募"],
+  ["pvp", "PVP"], ["pve", "PVE"],
+]);
+const extras = new Map([
+  ["功能列表", functionMenu],
+  ...["默认区服", "服务器别名"].map((name) => [name, channelSettings]),
+  ...["外观比价", "外观走势", "提交外观别名"].map((name) => [name, appearanceFeatures]),
+  ["外观识别", async (...args) => (await import("./recognition.mjs")).recognizeAppearance(...args)],
+  ...["绑定角色", "解绑角色", "我的角色", "批量在线"].map((name) => [name, roleBindings]),
+  ["绑定推栏", () => pushBindingHelp],
+  ["招募", (_command, args, context, settings) => recruitQuery(args, context, settings)],
+  ...["订阅开服", "蹲号", "订阅外观", "订阅交易行", "取消订阅", "订阅列表",
+    "订阅马场", "退订马场", "设置订阅过滤", "查看订阅过滤", "取消订阅过滤"].map((name) => [name, subscriptions]),
+  ["抓马", horseQuery],
+  ["全服抓马", horseQuery],
+  ...teamCommands.map((name) => [name, teams]),
+  ["万宝楼", (_command, args) => marketCommand(args)],
+  ["奇遇", (_command, args) => args.length ? adventureGuide(args.join(" ")) : "用法 奇遇 白日梦"],
+  ...["日常", "PVP", "PVE"].map((name) => [name, (command) => daily(command)]),
+  ...["名剑排行", "百战"].map((name) => [name, (command) => protectedGameQuery(command)]),
+]);
+const withServer = new Map([
+  ["交易行热门", { handler: (server, context) => tradeRank(server, context), optional: true }],
+  ["金价", { handler: goldPrice }],
+  ["近期奇遇", { handler: (server) => protectedGameQuery("近期奇遇", server) }],
+]);
+for (const name of ["角色奇遇", "名剑战绩"]) {
+  queries.set(name, (server, role) => protectedGameQuery(name, server, role));
+}
+
+function parseRoleCommand(command, args, settings) {
+  const mode = command === "名片" ? undefined : equipmentType(args.at(-1));
+  const parts = mode ? args.slice(0, -1) : args;
+  const explicit = parts.length > 1;
+  const server = explicit ? parts[0] : settings.server;
+  const name = explicit ? parts.slice(1).join(" ") : parts[0];
+  if (!server || !name || server.length > 20 || name.length > 60) {
+    return { command, usage: `请发「${command} 梦江南 角色名」，也可用游戏角色 ID。设置默认区服后，可省略区服。` };
+  }
+  return { command, server: settings.aliases?.[aliasKey(server)] ?? server, name, mode };
+}
+
+async function recruitQuery(args, context, settings) {
+  const first = args[0];
+  const last = args.at(-1);
+  const label = recruitLabels.get(last) ?? 3;
+  const query = recruitLabels.has(last) ? args.slice(0, -1) : args;
+  let server = settings.server;
+  let keyword = query.join(" ");
+  if (!credential("JX3API_TOKEN")) return gameRecruitment(server, keyword, label);
+  if (query.length && first.length <= 20) {
+    const direct = context ? await canonicalServer(context, first) : await resolveServer(first);
+    if (direct) {
+      server = direct;
+      keyword = query.slice(1).join(" ");
+    }
+  }
+  server = server ? (context ? await canonicalServer(context, server) : await resolveServer(server)) : null;
+  if (!server || keyword.length > 60) return recruitUsage;
+  return gameRecruitment(server, keyword, label);
+}
+
+export function parseCommand(text, settings = {}) {
+  const normalized = text.trim().replace(/^[\/／]\s*/, "");
+  if (!normalized || normalized.length > 300) return null;
+  if (/^[1-9]\d?$/.test(normalized) && Number(normalized) <= auctionPageSize) return { selection: Number(normalized) };
+  if (normalized === "上一页" || normalized === "下一页") return { pageDelta: normalized === "上一页" ? -1 : 1 };
+  const [keyword, ...args] = normalized.split(/\s+/);
+  if (["订阅", "退订"].includes(keyword) && horseTopic(args[0]?.split("-")[0])) {
+    return { command: keyword + "马场", args };
+  }
+  let command = shorthand.get(keyword) ?? keyword;
+  if (command === "剑三帮助") return { command, usage };
+  if (command === "功能列表" && args.length) return null;
+  if (command === "物价v2" && args.length > 1 && /[,，、]/.test(args.join(" "))) command = "外观比价";
+  if (roleQueries.has(command)) return parseRoleCommand(command, args, settings);
+  const handler = queries.get(command);
+  if (!handler) {
+    if (extras.has(command)) return { command, args: command === "外观比价" ? args.join(" ").split(/[\s,，、]+/).filter(Boolean) : args };
+    if (withServer.has(command)) {
+      return args.length <= 1 ? { command, server: args[0] ?? settings.server } : { command, usage };
+    }
+    return null;
+  }
+  let [server, ...parts] = args;
+  if (handler === serverStatus) {
+    if (command === "全区开服" && !args.length) return { command, server: undefined };
+    if (command === "开服" && args.length <= 1 && (!server || server.length <= 20)) return { command, server: server ?? settings.server };
+    return { command, usage };
+  }
+  let page;
+  if (handler === auction && args.length > (settings.server ? 1 : 2)) {
+    const match = args.at(-1).match(/^(?:第(\d{1,3})页|(\d{1,3}))$/);
+    if (match) {
+      page = Number(match[1] ?? match[2]);
+      [server, ...parts] = args.slice(0, -1);
+    }
+  }
+  const pageArg = page === undefined ? {} : { page };
+  if (handler === appearance && server && !parts.length && server.length <= 60) return { command, server: settings.server ?? "", name: server };
+  if (handler === roleOnline && !server) return { command: "批量在线", args: [] };
+  if (!parts.length && server && settings.server && server.length <= 60) return { command, server: settings.server, name: server, ...pageArg };
+  const name = parts.join(" ");
+  if (!server || !name || server.length > 20 || name.length > 60) {
+    return { command, usage: handler === roleOnline ? onlineUsage : usage };
+  }
+  return { command, server: settings.aliases?.[aliasKey(server)] ?? server, name, ...pageArg };
+}
+
+export function parseMessageCommand(message, appId, settings) {
+  if (message.author?.isBot || message.senderIsBot) return null;
+  if (message.kind === "c2c") return parseCommand(message.content || "", settings);
+  if (message.kind !== "group") return null;
+  const selfMention = message.mentions?.find((entry) => entry.is_you);
+  const prefixes = [`<@${appId}>`, `<@!${appId}>`];
+  if (selfMention?.member_openid) prefixes.push(`<@${selfMention.member_openid}>`, `<@!${selfMention.member_openid}>`);
+  const text = (message.content || "").trimStart();
+  const prefix = prefixes.find((candidate) => text.startsWith(candidate));
+  const result = parseCommand(prefix ? text.slice(prefix.length) : text, settings);
+  return !prefix && message.rawEventType === "GROUP_MESSAGE_CREATE" && result?.usage === usage && result.command !== "剑三帮助"
+    ? null : result;
+}
+
+export function resolveSelection(command, recent) {
+  if (!command?.selection && !command?.pageDelta) return command;
+  if (!(recent?.expires > Date.now())) return null;
+  if (command.selection) {
+    const choice = recent.items[command.selection - 1];
+    return choice ? { command: "交易行详细", ...choice } : null;
+  }
+  if (!recent.pageContext) return null;
+  const page = recent.pageContext.page + command.pageDelta;
+  return { command: "交易行", ...recent.pageContext, page, paginate: true };
+}
+
+export async function replyFor({ command, usage: example, server, name, page, paginate, mode, args = [], exactAppearance = false }, context) {
+  if (example || !command) return { text: example ?? "请先查询交易行，再发送结果中的序号。" };
+  try {
+    let reply;
+    const extra = extras.get(command);
+    const scoped = withServer.get(command);
+    const role = roleQueries.get(command);
+    if (extra) {
+      reply = await extra(command, args, context, chatState(context), exactAppearance);
+    } else {
+      const handler = queries.get(command);
+      const options = handler === serverStatus ? { allowJx3Api: false } : undefined;
+      const canonical = server ? (context ? await canonicalServer(context, server, options) : await resolveServer(server, options)) : server;
+      if (server && !canonical) return { text: `未找到国服区服「${server}」。发 服务器别名 查看用法，或使用国服区服全名。` };
+      if (role) {
+        reply = await role(canonical, name, mode);
+      } else if (scoped) {
+        if (!canonical && !scoped.optional) return { text: `发 ${command} 双梦，或先设置默认区服。` };
+        reply = await scoped.handler(canonical, context);
+      } else if (handler === appearance) {
+        const resolved = exactAppearance ? name : effectiveName(context, name);
+        const quote = await appearance(canonical, resolved, { approximate: !exactAppearance });
+        reply = addAppearanceOptions(await addAppearancePriceDetails(context, quote), canonical);
+      } else {
+        reply = await handler(canonical, name, page);
+        if (handler === auction && reply?.pageContext && !paginate) rememberTrade(context, canonical, name);
+      }
+    }
+    return typeof reply === "string" ? { text: reply } : reply;
+  } catch (error) {
+    return { text: queryErrorReply(error) };
+  }
+}
