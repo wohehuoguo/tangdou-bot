@@ -440,8 +440,8 @@ function auctionHeader(ctx, card) {
   text(ctx, page, right, 70, { size: 16, width: 144, color: colors.muted, align: "right" });
 }
 
-function wrapLines(ctx, value, available, limit) {
-  ctx.font = `400 17px ${font}`;
+function wrapLines(ctx, value, available, limit = Infinity, size = 17, weight = 400) {
+  ctx.font = `${weight} ${size}px ${font}`;
   const rows = [];
   for (const paragraph of value.split("\n")) {
     let previous = "";
@@ -889,7 +889,65 @@ function renderFunctionMenu({ groups }) {
   return canvas.encode("png");
 }
 
+function renderAnnouncement({ title, subtitle, stats, announcementBody: body, note, source }) {
+  const colors = marketTheme;
+  const measure = createCanvas(1, 1).getContext("2d");
+  const textWidth = right - inset;
+  const titleLines = wrapLines(measure, title, textWidth, Infinity, 31, 700);
+  const headerHeight = 64 + titleLines.length * 36;
+  const lineHeight = 32;
+  const paragraphs = body.map((value, index) => {
+    const heading = /^(?:◎|[【〖].{1,20}[】〗]$)/u.test(value);
+    const subheading = !heading && /^\d{1,2}[.．、].{1,34}$/u.test(value);
+    const size = heading ? 23 : 22;
+    const weight = heading || subheading ? 700 : 400;
+    const color = heading ? colors.accent : colors.ink;
+    const lines = wrapLines(measure, value, textWidth, Infinity, size, weight);
+    return { lines, size, weight, color, gap: index ? (heading ? 13 : 6) : 0 };
+  });
+  const summaryTop = 24 + headerHeight;
+  const paperTop = summaryTop + (stats.length ? 71 : 0);
+  const paperHeight = paragraphs.length ? 32 + paragraphs.reduce((height, { lines, gap }) => height + gap + lines.length * lineHeight, 0) : 0;
+  const foot = paperTop + paperHeight + 13;
+  const canvas = createCanvas(width, foot + (note ? 62 : 38));
+  const ctx = canvas.getContext("2d");
+  ctx.textBaseline = "top";
+  ctx.fillStyle = colors.background;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  box(ctx, margin, 14, panelWidth, headerHeight, 13, "#193a40");
+  text(ctx, "剑网3 · 国服公告", inset, 25, { size: 16, width: textWidth, color: "#cde8e4", weight: 600 });
+  titleLines.forEach((value, index) => text(ctx, value, inset, 44 + index * 36,
+    { size: 31, width: textWidth, color: "#f5fbfa", weight: 700 }));
+  text(ctx, subtitle, inset, 47 + titleLines.length * 36, { size: 16, width: textWidth, color: "#cde8e4" });
+
+  const gap = 8;
+  const tileWidth = (panelWidth + gap) / Math.max(1, stats.length) - gap;
+  stats.forEach(({ label, value }, index) => {
+    const x = margin + index * (tileWidth + gap);
+    box(ctx, x, summaryTop, tileWidth, 61, 10, colors.paper);
+    text(ctx, label, x + 14, summaryTop + 8, { size: 15, width: tileWidth - 28, color: colors.muted });
+    text(ctx, value, x + 14, summaryTop + 28, { size: 21, width: tileWidth - 28, color: colors.ink, weight: 700 });
+  });
+
+  if (paperHeight) {
+    box(ctx, margin, paperTop, panelWidth, paperHeight, 12, colors.paper);
+    let top = paperTop + 16;
+    for (const { lines, size, weight, color, gap } of paragraphs) {
+      top += gap;
+      for (const value of lines) {
+        text(ctx, value, inset, top, { size, width: textWidth, color, weight });
+        top += lineHeight;
+      }
+    }
+  }
+  if (note) text(ctx, note, inset, foot, { size: 16, width: panelWidth - 50, color: colors.muted });
+  text(ctx, source, inset, foot + (note ? 25 : 0), { size: 16, width: panelWidth - 50, color: colors.muted });
+  return canvas.encode("png");
+}
+
 export async function renderCard(card) {
+  if (card.announcementBody) return renderAnnouncement(card);
   if (card.type === "功能列表") return renderFunctionMenu(card);
   if (card.type === "抓马" && card.brief) return renderHorseBrief(card);
   if (["交易行", "交易行详情", "外观价格", "外观走势"].includes(card.type)) return renderMarketCard(card);

@@ -3,6 +3,7 @@ import { dateLabel, fetchJson } from "./game.mjs";
 const origin = "https://jx3.xoyo.com";
 const listModes = new Map([["更新公告", "版本与维护"], ["维护公告", "维护"], ["版本公告", "版本"]]);
 const recent = new Map();
+const entities = { nbsp: " ", amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
 
 function officialApi(action, params) {
   const url = new URL("/api.php", origin);
@@ -25,8 +26,12 @@ function cachedRequest(key, load) {
 
 function readText(html) {
   return String(html ?? "").replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
-    .replace(/<br\s*\/?\s*>|<\/(?:p|div|li|h[1-6])>/gi, "\n")
-    .replace(/<[^>]*>/g, "").replace(/&nbsp;|&#160;/gi, " ").replace(/&amp;/gi, "&")
+    .replace(/<br\s*\/?\s*>|<\/(?:p|div|li|tr|h[1-6])>/gi, "\n")
+    .replace(/<[^>]*>/g, "").replace(/&(#x[0-9a-f]+|#\d+|nbsp|amp|lt|gt|quot|apos);/gi, (match, entity) => {
+      if (!entity.startsWith("#")) return entities[entity.toLowerCase()];
+      const code = /^#x/i.test(entity) ? Number.parseInt(entity.slice(2), 16) : Number(entity.slice(1));
+      return code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? String.fromCodePoint(code) : match;
+    })
     .replace(/[\u0000-\u0009\u000b-\u001f\u007f\u200b\u202a-\u202e]/g, "").trim();
 }
 
@@ -61,7 +66,9 @@ export async function latestAnnouncement(command, args) {
   const latest = notices.find(({ kind }) => command === "更新公告" || kind === mode);
   if (!latest) return `剑网3官网近期暂无「${mode}」公告。`;
   const detail = await readAnnouncement(latest.id).catch(() => null);
-  if (detail?.kind === latest.kind) return formatAnnouncement({ ...detail, time: detail.time || latest.time }, command);
+  if (detail?.kind === latest.kind && detail.content) {
+    return formatAnnouncement({ ...detail, time: detail.time || latest.time }, command);
+  }
   return formatAnnouncement(latest, command, "官网正文暂时取不到。");
 }
 
@@ -71,24 +78,6 @@ function maintenanceFacts(title, content) {
   const completed = title.includes("已完成");
   return [completed && { label: "官网标记", value: "已完成" }, start && { label: "维护开始", value: start },
     end && { label: completed ? "原预计结束" : "预计结束", value: end }].filter(Boolean);
-}
-
-function updateSections(content) {
-  const sections = new Map();
-  let topics;
-  for (const line of content.split("\n")) {
-    const heading = line.match(/^\s*◎\s*(\S.{0,47}?)\s*$/u)?.[1];
-    if (heading) {
-      topics = sections.get(heading) ?? new Set();
-      sections.set(heading, topics);
-      continue;
-    }
-    const topic = line.match(/^\s*\d{1,2}[、.．]\s*(\S.{0,33}?)\s*$/u)?.[1];
-    if (topic && topics && topics.size < 3) topics.add(topic);
-  }
-  return [...sections].slice(0, 10).map(([label, topics], index) => ({
-    number: index + 1, label, detail: [...topics].join(" · "), value: "",
-  }));
 }
 
 function readAnnouncement(id) {
@@ -103,12 +92,15 @@ function readAnnouncement(id) {
 function formatAnnouncement({ id, title, kind, time, content = "" }, type, note) {
   const published = dateLabel(time);
   const facts = kind === "维护" ? maintenanceFacts(title, content) : [];
-  const rows = kind === "版本" ? updateSections(content) : [];
+  const body = content.split("\n").map((line) => line.trim()).filter(Boolean);
+  const bodyText = body.join("\n");
+  const excerpt = bodyText.length > 850 ? `${bodyText.slice(0, 850)}…\n可在剑网3官网按标题查阅全文。` : bodyText;
   const url = `${origin}/index/#/article-details?kid=${id}`;
+  const subtitle = `官网发布 ${published}`;
   return {
-    text: [`【${title}】`, `发布 ${published} · 官网公告编号 ${id}`, ...facts.map(({ label, value }) => `${label} ${value}`),
-      ...rows.map(({ label, detail }) => detail ? `${label} · ${detail}` : label), note, "完整内容可在剑网3官网按公告标题查找。"].filter(Boolean).join("\n"),
-    card: { type, title, subtitle: `发布 ${published}`, stats: facts, columns: ["公告章节", ""], rows, note, source: `官网原文 ${url}` },
+    text: [`【${title}】`, subtitle, ...facts.map(({ label, value }) => `${label} ${value}`), excerpt, note,
+      `剑网3官网 · 公告编号 ${id}`].filter(Boolean).join("\n"),
+    card: { type, title, subtitle, stats: facts, announcementBody: body, note, source: `官网原文 ${url}` },
   };
 }
 
@@ -117,5 +109,6 @@ export async function announcementDetail(command, args) {
   if (args.length !== 1 || !/^\d{6,10}$/.test(id)) return "要查最新一条请发「更新公告」。也可发「公告详情 公告编号」。";
   const detail = await readAnnouncement(id).catch(() => undefined);
   if (detail === undefined) return "剑网3官网公告正文暂时取不到，请稍后再查。";
-  return detail ? formatAnnouncement(detail, command) : "未找到这条国服版本或维护公告。可发「更新公告」查看最新一条。";
+  return detail ? formatAnnouncement(detail, command, detail.content ? "" : "官网正文暂时取不到。")
+    : "未找到这条国服版本或维护公告。可发「更新公告」查看最新一条。";
 }
