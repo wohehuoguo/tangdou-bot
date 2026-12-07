@@ -8,6 +8,7 @@ import { credential, pushBindingHelp } from "./config.mjs";
 import { equipmentPanel, equipmentType, gameRecruitment, roleCard } from "./roles.mjs";
 import { horseQuery, horseTopic } from "./horses.mjs";
 import { functionMenu } from "./menu.mjs";
+import { announcementDetail, announcementList } from "./announcements.mjs";
 
 const usage = [
   "【糖豆包 · 剑网3查询】",
@@ -18,6 +19,7 @@ const usage = [
   "在线 双梦 角色名或ID · 绑定推栏 · 绑定角色 双梦 角色名 · 批量在线",
   "属性 双梦 角色名或ID · 装备 双梦 角色名或ID PVE · 名片 双梦 角色名或ID",
   "金价 双梦 · 奇遇 白日梦 · 日常 · PVP · PVE",
+  "更新公告 · 版本公告 · 维护公告 · 发序号看详情",
   "万宝楼 纯阳 1000 · 蹲号 纯阳 1000 · 订阅开服 双梦 · 订阅列表",
   "订阅外观 狐金 20000元 · 订阅交易行 双梦 五行石（六级） 600金",
   "抓马 双梦 · 全服抓马 的卢 1 · 订阅 抓马 · 订阅 的卢 · 退订 抓马",
@@ -57,6 +59,8 @@ const shorthand = new Map([
 ]);
 const extras = new Map([
   ["功能列表", functionMenu],
+  ...["更新公告", "维护公告", "版本公告"].map((name) => [name, announcementList]),
+  ["公告详情", announcementDetail],
   ...["默认区服", "服务器别名"].map((name) => [name, channelSettings]),
   ...["外观比价", "外观走势", "提交外观别名"].map((name) => [name, appearanceFeatures]),
   ["外观识别", async (...args) => (await import("./recognition.mjs")).recognizeAppearance(...args)],
