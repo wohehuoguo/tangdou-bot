@@ -115,9 +115,13 @@ test("renders the function list from QQ group and private commands", async () =>
   assert.deepEqual(parseMessageCommand(direct.msg, appId), command);
   assert.equal(parseCommand("功能 什么时候更新"), null);
   const { text, card } = await replyFor(command);
+  assert.match(text, /回 2 或 选 2.*上一页、下一页/);
+  assert.match(text, /设置默认区服 双梦.*交易行 五行石/);
   assert.match(text, /马场 双梦/);
+  assert.match(text, /万宝楼 寄售编号/);
+  assert.match(text, /小药 小吃.*小药 制药/);
   assert.match(text, /交易行与外观价格订阅共用 5 条额度/);
-  assert.doesNotMatch(text, /待配置|角色名片|批量在线|名剑战绩/);
+  assert.doesNotMatch(text, /待配置|角色名片|批量在线|名剑战绩|试炼秒伤/);
   assert.equal((await renderCard(card)).readUInt32BE(0), 0x89504e47);
 });
 

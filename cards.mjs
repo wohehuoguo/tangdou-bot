@@ -959,48 +959,88 @@ async function renderHorseBrief(card) {
   return canvas.encode("png");
 }
 
-function renderFunctionMenu({ groups }) {
+function renderFunctionMenu({ guide, groups }) {
   const colors = marketTheme;
+  const measure = createCanvas(1, 1).getContext("2d");
   const gap = 12;
-  const colWidth = (panelWidth - gap) / 2;
-  const itemHeight = 55;
-  const headingHeight = 49;
-  const noteHeight = 29;
-  const firstPanel = 113;
-  const panelPairs = [];
-  for (let i = 0; i < groups.length; i += 2) {
-    const panels = groups.slice(i, i + 2);
-    const height = Math.max(...panels.map(({ items, note }) => headingHeight + items.length * itemHeight + (note ? noteHeight : 0)));
-    panelPairs.push({ panels, height });
-  }
-  const height = firstPanel + panelPairs.reduce((total, pair) => total + pair.height + gap, 0) + 4;
+  const commandX = inset + 197;
+  const commandWidth = right - commandX;
+  const commandSize = 18;
+  const chipPadding = 10;
+  const tipX = inset + 104;
+  const tips = guide.map(([label, detail]) => {
+    const lines = wrapLines(measure, detail, right - tipX, Infinity, 18);
+    return { label, lines, height: 13 + lines.length * 23 };
+  });
+  const tipHeight = 20 + tips.reduce((sum, tip) => sum + tip.height, 0);
+  const sectionHeader = 46;
+  const panels = groups.map(({ title, items }) => {
+    const rows = items.map(([label, examples, hint]) => {
+      const tags = [];
+      let x = 0;
+      let y = 0;
+      let rowHeight = 0;
+      for (const example of examples) {
+        const lines = wrapLines(measure, example, commandWidth - 2 * chipPadding, Infinity, commandSize, 600);
+        const w = Math.ceil(Math.max(...lines.map((line) => measure.measureText(line).width))) + 2 * chipPadding;
+        if (x && x + w > commandWidth) {
+          x = 0;
+          y += rowHeight + 6;
+          rowHeight = 0;
+        }
+        const h = 10 + lines.length * 22;
+        tags.push({ x, y, w, h, lines });
+        x += w + 8;
+        rowHeight = Math.max(rowHeight, h);
+      }
+      const tagHeight = y + rowHeight;
+      const notes = hint ? wrapLines(measure, hint, commandWidth, Infinity, 16) : [];
+      const labelLines = wrapLines(measure, label, commandX - inset - 16, Infinity, 19, 600);
+      const height = 20 + Math.max(labelLines.length * 24, tagHeight + (notes.length ? 5 + notes.length * 21 : 0));
+      return { labelLines, tags, notes, tagHeight, height };
+    });
+    return { title, rows, height: sectionHeader + rows.reduce((sum, row) => sum + row.height, 0) + 4 };
+  });
+  const tipsTop = 93;
+  const height = tipsTop + tipHeight + gap + panels.reduce((total, panel) => total + panel.height + gap, 0) + 6;
   const canvas = createCanvas(width, height);
   const ctx = canvas.getContext("2d");
   ctx.textBaseline = "top";
   ctx.fillStyle = colors.background;
   ctx.fillRect(0, 0, width, height);
 
-  box(ctx, margin, 16, panelWidth, 85, 15, "#193a40");
-  text(ctx, "糖豆包 · 功能列表", margin + 20, 27, { size: 32, width: 475, color: "#f5fbfa", weight: 700 });
-  text(ctx, "群里 @糖豆包 后发指令，私聊直接发指令", margin + 21, 65,
-    { size: 17, width: 520, color: "#cee7e4" });
-  text(ctx, "剑网3 · 国服", width - margin - 20, 38,
+  box(ctx, margin, 16, panelWidth, 65, 15, "#193a40");
+  text(ctx, "糖豆包 · 功能列表", inset, 27, { size: 32, width: 475, color: "#f5fbfa", weight: 700 });
+  text(ctx, "剑网3 · 国服", right, 37,
     { size: 18, width: 192, color: "#cee7e4", align: "right" });
 
-  let y = firstPanel;
-  for (const { panels, height: panelHeight } of panelPairs) {
-    for (const [index, { title, items, note }] of panels.entries()) {
-      const x = margin + index * (colWidth + gap);
-      box(ctx, x, y, colWidth, panelHeight, 12, colors.paper);
-      box(ctx, x + 15, y + 16, 4, 19, 2, colors.accent);
-      text(ctx, title, x + 26, y + 12, { size: 24, width: colWidth - 40, color: colors.ink, weight: 700 });
-      items.forEach(([label, example], index) => {
-        const top = y + headingHeight + index * itemHeight;
-        if (index) line(ctx, x + 15, top - 4, x + colWidth - 15, colors.rule);
-        text(ctx, label, x + 15, top + 2, { size: 19, width: colWidth - 30, color: colors.ink, weight: 600 });
-        text(ctx, example, x + 15, top + 25, { size: 17, width: colWidth - 30, color: colors.blue });
-      });
-      if (note) text(ctx, note, x + 15, y + panelHeight - 28, { size: 15, width: colWidth - 30, color: colors.accent });
+  box(ctx, margin, tipsTop, panelWidth, tipHeight, 12, colors.paper);
+  let top = tipsTop + 13;
+  for (const { label, lines, height } of tips) {
+    text(ctx, label, inset, top, { size: 19, width: tipX - inset - 12, color: colors.accent, weight: 700 });
+    lines.forEach((value, index) => text(ctx, value, tipX, top + index * 23,
+      { size: 18, width: right - tipX, color: colors.ink }));
+    top += height;
+  }
+
+  let y = tipsTop + tipHeight + gap;
+  for (const { title, rows, height: panelHeight } of panels) {
+    box(ctx, margin, y, panelWidth, panelHeight, 12, colors.paper);
+    box(ctx, inset, y + 12, 4, 22, 2, colors.accent);
+    text(ctx, title, inset + 14, y + 8, { size: 24, width: right - inset - 14, color: colors.ink, weight: 700 });
+    top = y + sectionHeader;
+    for (const { labelLines, tags, notes, tagHeight, height } of rows) {
+      line(ctx, inset, top, right, colors.rule);
+      labelLines.forEach((value, index) => text(ctx, value, inset, top + 12 + index * 24,
+        { size: 19, width: commandX - inset - 16, color: colors.ink, weight: 600 }));
+      for (const tag of tags) {
+        box(ctx, commandX + tag.x, top + 9 + tag.y, tag.w, tag.h, 7, "#eaf2fb");
+        tag.lines.forEach((value, index) => text(ctx, value, commandX + tag.x + chipPadding, top + 13 + tag.y + index * 22,
+          { size: commandSize, width: tag.w - 2 * chipPadding, color: colors.blue, weight: 600 }));
+      }
+      notes.forEach((value, index) => text(ctx, value, commandX, top + 14 + tagHeight + index * 21,
+        { size: 16, width: commandWidth, color: colors.muted }));
+      top += height;
     }
     y += panelHeight + gap;
   }
