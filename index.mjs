@@ -8,6 +8,7 @@ import { checkTeamReminders } from "./teams.mjs";
 import { refreshAppearances } from "./features.mjs";
 import { chatKey, chatState, openState } from "./state.mjs";
 import { checkHorseSubscriptions, horseCheckInterval } from "./horses.mjs";
+import { enableCraftCatalogCache, refreshCraftCatalog } from "./craft.mjs";
 
 const abort = new AbortController();
 process.once("SIGINT", () => abort.abort());
@@ -38,6 +39,7 @@ async function run() {
   const selections = new Map();
   const minefieldReplies = new Map();
   const store = openState();
+  enableCraftCatalogCache();
   let timer;
   let checking = false;
   let reminding = false;
@@ -46,6 +48,7 @@ async function run() {
   const notify = async ({ scope, targetId }, content) => { await bot.sendText({ scope, targetId }, content); };
   function startPoller() {
     if (timer) return;
+    void refreshCraftCatalog().catch(() => {});
     timer = setInterval(async () => {
       if (checking || abort.signal.aborted) return;
       checking = true;
@@ -53,6 +56,7 @@ async function run() {
         await Promise.allSettled([
           checkSubscriptions(store, notify),
           refreshAppearances(store),
+          refreshCraftCatalog(),
         ]);
       } finally {
         checking = false;

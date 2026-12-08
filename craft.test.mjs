@@ -1,4 +1,7 @@
 import { strict as assert } from "node:assert";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { parseCommand, parseMessageCommand, replyFor, resolveSelection } from "./commands.mjs";
 import { renderCard } from "./cards.mjs";
@@ -123,7 +126,7 @@ test("craft commands price NPC materials and expected outputs, rank by energy, a
   assert.match(cost.text, /可商店购买的原料 · 10金 · 2 个 · 单价 5金 · NPC 金币价/);
   assert.match(cost.text, /预计 2\.5 个/);
   assert.match((await run("成本 双梦 缺货药剂")).text, /缺报价原料 · 缺报价.*近 48 小时无报价样本/);
-  assert.match((await run("成本排行 双梦")).text, /当季配方表暂时下载失败/);
+  assert.match((await run("成本排行 双梦")).text, /配方表同步失败/);
   const rank = await run("成本排行 双梦");
   assert.equal(recipeReads, 4);
   assert.equal(mirrorReads, 2);
@@ -166,4 +169,59 @@ test("craft commands price NPC materials and expected outputs, rank by energy, a
   for (const reply of [cost, rank, enchant, guide]) {
     assert.equal((await renderCard(reply.card)).readUInt32BE(0), 0x89504e47);
   }
+});
+
+test("craft metadata survives process startup and an upstream outage, with an age limit", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "tangdou-craft-cache-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const path = join(folder, "craft-catalog.json");
+  const hour = 60 * 60_000;
+  const now = Date.now() + hour;
+  t.mock.method(Date, "now", () => now);
+  const types = ["cooking", "medicine", "founding", "tailoring", "furniture"];
+  const recipe = { type: "cooking", season: 9, name: "缓存食谱", id: 1, product: "5_2",
+    materials: [["5_3", 2]], outputs: [["5_2", { expected: 1 }]] };
+  const catalogs = types.map((type) => ({ type, entries: type === "cooking" ? [recipe] : [], missing: 0 }));
+  const store = (ageHours) => writeFile(path, JSON.stringify({
+    schema: 1, revision: "a".repeat(40), syncedAt: now - ageHours * hour, catalogs,
+  }));
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    throw new TypeError("offline");
+  });
+  t.mock.method(console, "warn", () => {});
+
+  await store(1);
+  const fresh = await import("./craft.mjs?fresh-snapshot");
+  fresh.enableCraftCatalogCache(path);
+  assert.equal((await fresh.refreshCraftCatalog()).season, 9);
+  assert.equal(fetch.mock.callCount(), 0);
+
+  await store(7);
+  const stale = await import("./craft.mjs?stale-snapshot");
+  stale.enableCraftCatalogCache(path);
+  const cached = await stale.refreshCraftCatalog();
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(cached.syncedAt, now - 7 * hour);
+  assert.equal(cached.catalogs[0].entries[0].materials.get("5_3"), 2);
+  assert.equal((await stale.refreshCraftCatalog()).syncedAt, cached.syncedAt);
+  assert.equal(fetch.mock.callCount(), 2);
+
+  await store(25);
+  const expired = await import("./craft.mjs?expired-snapshot");
+  expired.enableCraftCatalogCache(path);
+  await assert.rejects(expired.refreshCraftCatalog(), /暂无可用的近期缓存/);
+
+  await store(47);
+  const previousCalls = fetch.mock.callCount();
+  fetch.mock.mockImplementation(async (input) => {
+    assert.ok(new URL(input).pathname.endsWith("/info/refs"));
+    return new Response(`003d${"a".repeat(40)} refs/heads/main\n`);
+  });
+  const unchanged = await import("./craft.mjs?unchanged-snapshot");
+  unchanged.enableCraftCatalogCache(path);
+  const reverified = await unchanged.refreshCraftCatalog();
+  assert.equal(fetch.mock.callCount(), previousCalls + 1);
+  assert.equal(reverified.syncedAt, now - 47 * hour);
+  assert.equal(reverified.verifiedAt, now);
+  assert.equal(JSON.parse(await readFile(path, "utf8")).verifiedAt, now);
 });

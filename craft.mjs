@@ -1,3 +1,7 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { canonicalServer } from "./features.mjs";
 import { QueryError, auctionHourlyQuotes, auctionPageSize, cachedHistory, compactCoin, dateLabel, fetchBytes, fetchJson, getItems } from "./game.mjs";
 import { chatState } from "./state.mjs";
@@ -5,7 +9,6 @@ import { chatState } from "./state.mjs";
 const box = "https://node.jx3box.com";
 const recipeRepo = "HornCopper/Inkar-Suki";
 const recipeDir = "src/assets/source/jx3/tabs/recipe/";
-const recipeTables = `https://raw.githubusercontent.com/${recipeRepo}/refs/heads/main/${recipeDir}`;
 const recipeRefs = `https://github.com/${recipeRepo}.git/info/refs?service=git-upload-pack`;
 const craftTypes = new Map([
   ["cooking", "烹饪"], ["medicine", "制药"], ["founding", "铸造"], ["tailoring", "缝纫"], ["furniture", "梓匠"],
@@ -15,6 +18,9 @@ const consumableTypes = new Map([["cooking", "小吃"], ["medicine", "小药"]])
 const effectGroups = ["基础属性", "会心", "破防", "加速", "攻击", "治疗", "仇恨", "其他增益"];
 const minute = 60_000;
 const day = 24 * 60 * minute;
+const catalogRefreshAge = 6 * 60 * minute;
+const catalogMaxAge = day;
+const defaultCatalogFile = fileURLToPath(new URL("./.runtime/craft-catalog.json", import.meta.url));
 const maxQuoteAge = 2 * day;
 const probabilityScale = 1_048_576;
 const sources = {
@@ -26,6 +32,12 @@ const number = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 3 });
 const itemsKey = (type, id) => Number(type) > 0 && Number(id) > 0 ? `${type}_${id}` : "";
 const normalName = (s) => s.normalize("NFKC").replace(/\s+/gu, "");
 export const craftCommands = ["成本", "成本排行", "交易行附魔"];
+
+let catalogFile;
+let catalogLoaded;
+let savedCatalog;
+let catalogRefresh;
+let catalogRetryAt = 0;
 
 function endpoint(path, params = {}) {
   const url = new URL(path, box);
@@ -64,16 +76,13 @@ function recipeRevision() {
   });
 }
 
-async function readRecipeTable(name) {
+async function readRecipeTable(name, revision) {
   const file = name + ".tab";
-  const data = await fetchBytes(new URL(file, recipeTables), { timeout: 3500, retryTimeout: 4500 })
+  const data = await fetchBytes(`https://raw.githubusercontent.com/${recipeRepo}/${revision}/${recipeDir}${file}`,
+    { timeout: 3500, retryTimeout: 4500 })
     .catch(async (error) => {
       if (error.status && ![502, 503, 504].includes(error.status)) throw error;
-      const revision = await recipeRevision();
       return fetchBytes(`https://cdn.jsdelivr.net/gh/${recipeRepo}@${revision}/${recipeDir}${file}`);
-    })
-    .catch((error) => {
-      throw new QueryError("当季配方表暂时下载失败，请稍后重试。", { cause: error });
     });
   const [header, ...lines] = new TextDecoder("gb18030").decode(data).split(/\r?\n/u);
   const columns = header.replace(/^\uFEFF/u, "").split("\t");
@@ -110,30 +119,126 @@ function normalizeRecipe(index, row, season = row.nDlc) {
     bindsWithMaterial: Number(row.BindResultWithMaterial) === 1, materials, outputs };
 }
 
-function completeCatalog(type) {
-  return cachedHistory("craft-details:" + type, 6 * 60 * minute, async () => {
-    const table = type[0].toUpperCase() + type.slice(1);
-    const [index, recipes, displayed] = await Promise.all([
-      recipeIndex(type), readRecipeTable(table), readRecipeTable(table + "Display"),
-    ]);
-    const entries = index.flatMap((item) => {
-      const row = recipes.get(item.id);
-      const display = displayed.get(item.id);
-      if (!row || !display || display.bHide === "1" || itemsKey(row.CreateItemType1, row.CreateItemIndex1) !== item.product) return [];
-      return [normalizeRecipe(item, row, display.nDlc)];
-    });
-    if (!entries.length && index.length) throw new Error("recipe catalog out of sync");
-    return { entries, missing: index.length - entries.length };
+async function completeCatalog(type, revision) {
+  const table = type[0].toUpperCase() + type.slice(1);
+  const [index, recipes, displayed] = await Promise.all([
+    recipeIndex(type), readRecipeTable(table, revision), readRecipeTable(table + "Display", revision),
+  ]);
+  const entries = index.flatMap((item) => {
+    const row = recipes.get(item.id);
+    const display = displayed.get(item.id);
+    if (!row || !display || display.bHide === "1" || itemsKey(row.CreateItemType1, row.CreateItemIndex1) !== item.product) return [];
+    return [normalizeRecipe(item, row, display.nDlc)];
+  });
+  if (!entries.length && index.length) throw new Error("recipe catalog out of sync");
+  return { type, entries, missing: index.length - entries.length };
+}
+
+function buildCatalog(catalogs, revision, syncedAt, verifiedAt = syncedAt) {
+  const season = Math.max(0, ...catalogs.flatMap(({ entries }) => entries.map((recipe) => recipe.season)));
+  if (!season) throw new Error("craft season not available");
+  return { revision, syncedAt, verifiedAt, season, catalogs };
+}
+
+function usableCatalog(catalog) {
+  return catalog && Date.now() - catalog.verifiedAt < catalogMaxAge;
+}
+
+export function enableCraftCatalogCache(path = defaultCatalogFile) {
+  catalogFile = path;
+  catalogLoaded = readFile(path, "utf8").then((text) => {
+    const { schema, revision, syncedAt, verifiedAt = syncedAt, catalogs } = JSON.parse(text);
+    if (schema !== 1 || !/^[0-9a-f]{40}$/u.test(revision) || !Number.isSafeInteger(syncedAt)
+      || !Number.isSafeInteger(verifiedAt) || syncedAt <= 0 || verifiedAt < syncedAt || verifiedAt > Date.now()
+      || catalogs.length !== craftTypes.size || catalogs.some(({ type }, index) => type !== [...craftTypes.keys()][index])) {
+      throw new Error("invalid recipe snapshot");
+    }
+    for (const { entries } of catalogs) {
+      for (const recipe of entries) {
+        recipe.materials = new Map(recipe.materials);
+        recipe.outputs = new Map(recipe.outputs);
+      }
+    }
+    savedCatalog = buildCatalog(catalogs, revision, syncedAt, verifiedAt);
+  }).catch((error) => {
+    if (error.code !== "ENOENT") console.warn("配方缓存读取失败", error.code ?? error.name);
   });
 }
 
+async function writeCraftCache(path, data) {
+  const temp = `${path}.${randomUUID()}.tmp`;
+  await mkdir(dirname(path), { recursive: true });
+  try {
+    const text = JSON.stringify({ schema: 1, ...data }, (_key, value) => value instanceof Map ? [...value] : value);
+    await writeFile(temp, text, { mode: 0o600 });
+    await rename(temp, path);
+  } finally {
+    await rm(temp, { force: true });
+  }
+}
+
+function cachedCraftAttributes(kind, revision, read) {
+  const path = catalogFile && `${catalogFile}.${kind}.json`;
+  return cachedHistory(`craft-attributes:${kind}:${revision}`, Infinity, async () => {
+    if (path) {
+      const stored = await readFile(path, "utf8").then(JSON.parse).catch(() => null);
+      if (stored?.schema === 1 && stored.revision === revision && Array.isArray(stored.rows) && stored.rows.length) {
+        return stored.rows;
+      }
+    }
+    const rows = await read();
+    if (path && rows.length) await writeCraftCache(path, { revision, rows }).catch((error) =>
+      console.warn("技艺属性缓存保存失败", error.code ?? error.name));
+    return rows;
+  });
+}
+
+export async function refreshCraftCatalog() {
+  await catalogLoaded;
+  if (savedCatalog && Date.now() - savedCatalog.verifiedAt < catalogRefreshAge) return savedCatalog;
+  if (catalogRefresh) return catalogRefresh;
+  if (Date.now() < catalogRetryAt) {
+    if (usableCatalog(savedCatalog)) return savedCatalog;
+    throw new QueryError("配方表同步失败，暂无可用的近期缓存，请稍后重试。");
+  }
+  catalogRefresh = (async () => {
+    try {
+      const revision = await recipeRevision();
+      if (savedCatalog?.revision === revision) {
+        savedCatalog = { ...savedCatalog, verifiedAt: Date.now() };
+      } else {
+        const catalogs = await Promise.all([...craftTypes.keys()].map((type) => completeCatalog(type, revision)));
+        savedCatalog = buildCatalog(catalogs, revision, Date.now());
+      }
+      if (catalogFile) await writeCraftCache(catalogFile, savedCatalog).catch((error) =>
+        console.warn("配方缓存保存失败", error.code ?? error.name));
+      return savedCatalog;
+    } catch (error) {
+      if (catalogFile) {
+        catalogRetryAt = Date.now() + 5 * minute;
+        console.warn("配方表同步失败", error.status ?? error.cause?.code ?? error.name);
+      }
+      if (usableCatalog(savedCatalog)) return savedCatalog;
+      throw new QueryError("配方表同步失败，暂无可用的近期缓存，请稍后重试。", { cause: error });
+    } finally {
+      catalogRefresh = undefined;
+    }
+  })();
+  return catalogRefresh;
+}
+
 async function currentCraftRecipes(types) {
-  const catalogs = await Promise.all([...craftTypes.keys()].map(async (type) => ({ type, ...await completeCatalog(type) })));
-  const season = Math.max(0, ...catalogs.flatMap(({ entries }) => entries.map((recipe) => recipe.season)));
-  if (!season) throw new Error("craft season not available");
+  await catalogLoaded;
+  const current = usableCatalog(savedCatalog) ? savedCatalog : await refreshCraftCatalog();
+  if (Date.now() - current.verifiedAt >= catalogRefreshAge) void refreshCraftCatalog().catch(() => {});
+  const { season, revision, verifiedAt, catalogs } = current;
   const selected = catalogs.filter(({ type }) => types.includes(type));
   const entries = selected.flatMap(({ entries }) => entries.filter((recipe) => recipe.season === season));
-  return { season, entries, missing: selected.reduce((sum, item) => sum + item.missing, 0) };
+  return { season, revision, verifiedAt, entries, missing: selected.reduce((sum, item) => sum + item.missing, 0) };
+}
+
+function catalogSource(source, verifiedAt) {
+  return Date.now() - verifiedAt >= catalogRefreshAge ? `${source} · 配方版本核对于 ${dateLabel(verifiedAt / 1000)}` : source;
 }
 
 function describeConsumable(use, buffs) {
@@ -153,15 +258,16 @@ function describeConsumable(use, buffs) {
   return !effect || effect.includes("?") ? "属性数值暂未收录" : effect;
 }
 
-function consumableCatalog() {
-  return cachedHistory("craft-consumable-effects", 30 * minute, async () => {
-    const { season, entries } = await currentCraftRecipes([...consumableTypes.keys()]);
+async function consumableCatalog() {
+  const { season, verifiedAt, revision, entries } = await currentCraftRecipes([...consumableTypes.keys()]);
+  const rows = await cachedCraftAttributes("consumables", revision, async () => {
     const products = new Map();
     // 20、30 对应辅助、增强消耗品，制造暴击的精制品也来自同一配方。
     for (const recipe of entries.filter(({ category }) => category === 20 || category === 30)) {
       for (const id of recipe.outputs.keys()) products.set(id, recipe);
     }
     const items = await getItems([...products.keys()]);
+    if (items.size < products.size) throw new QueryError("小吃小药物品资料暂未完整同步，请稍后再试。");
     const effects = [...products].flatMap(([id, recipe]) => {
       const item = items.get(id);
       if (!item || item.category !== (recipe.type === "cooking" ? "食物" : "药品")) return [];
@@ -182,15 +288,19 @@ function consumableCatalog() {
       return { ...item, effect, group: group === "威胁" ? "仇恨" : (group ?? "其他增益") };
     });
     rows.sort((a, b) => (Number(b.effect.match(/\d+/u)?.[0]) || 0) - (Number(a.effect.match(/\d+/u)?.[0]) || 0));
-    return { season, rows };
+    if (rows.some(({ effect }) => effect === "属性数值暂未收录")) {
+      throw new QueryError("小吃小药属性暂未完整同步，请稍后再试。");
+    }
+    return rows;
   });
+  return { season, verifiedAt, rows };
 }
 
 export async function consumables(args) {
   const filters = new Map([["小吃", "cooking"], ["烹饪", "cooking"], ["小药", "medicine"], ["制药", "medicine"]]);
   const selected = filters.get(args[0]);
   if (args.length && (args.length > 1 || !selected)) return "发「小药」看当季小吃和小药，或发「小药 小吃」「小药 制药」分别查看。";
-  const { season, rows } = await consumableCatalog();
+  const { season, verifiedAt, rows } = await consumableCatalog();
   const filtered = rows.filter(({ type }) => !selected || type === selected);
   if (!filtered.length) return "当季小吃小药属性暂未收录，请稍后再查。";
   const columns = [...consumableTypes].filter(([type]) => !selected || type === selected);
@@ -200,7 +310,7 @@ export async function consumables(args) {
   const type = "小药";
   const title = selected ? `当季${consumableTypes.get(selected)}` : "当季小吃与小药";
   const tags = [`当季配方版本 ${season}`, `共 ${filtered.length} 种`];
-  const source = "剑网3魔盒 · 国服物品与增益数据";
+  const source = catalogSource("剑网3魔盒 · 国服物品与增益数据", verifiedAt);
   const text = [`【${title}】${tags.join(" · ")}`, ...groups.flatMap((group) => [
     group.title, ...group.columns.flat().map((row) => `${row.label} · ${row.effect}`),
   ]), source].join("\n");
@@ -335,9 +445,9 @@ function isRaidCraftedEquipment(recipe) {
     && recipe.bindsWithMaterial && /^[678]_/.test(recipe.product);
 }
 
-function rankPrices(server, types) {
-  return cachedHistory(`craft-rank:${server}:${types.join(",")}`, 5 * minute, async () => {
-    const catalog = await currentCraftRecipes(types);
+async function rankPrices(server, types) {
+  const catalog = await currentCraftRecipes(types);
+  const priced = await cachedHistory(`craft-rank:${catalog.revision}:${server}:${types.join(",")}`, 5 * minute, async () => {
     const eligible = catalog.entries.filter((recipe) => !isRaidCraftedEquipment(recipe));
     const excludedEquipment = catalog.entries.length - eligible.length;
     const entries = eligible.filter((recipe) => recipe.energy && recipe.materials.size && recipe.outputs.size);
@@ -350,6 +460,7 @@ function rankPrices(server, types) {
     return { rows, season: catalog.season, excluded: entries.length - rows.length,
       matching: eligible.length, excludedEquipment, missing: catalog.missing };
   });
+  return { ...priced, verifiedAt: catalog.verifiedAt };
 }
 
 function pageSlice(rows, page) {
@@ -362,7 +473,7 @@ async function rankReply(server, words, page) {
   if (requested.includes(undefined)) return "可筛选烹饪、制药、铸造、缝纫或梓匠。例如「成本排行 双梦 制药」。";
   const types = [...craftTypes.keys()].filter((type) => !requested.length || requested.includes(type));
   const title = requested.length ? types.map((type) => craftTypes.get(type)).join("、") : "全部制造技艺";
-  const { rows, season, excluded, matching, excludedEquipment, missing } = await rankPrices(server, types);
+  const { rows, season, verifiedAt, excluded, matching, excludedEquipment, missing } = await rankPrices(server, types);
   if (!matching && excludedEquipment) return `「${title}」已排除切糕装备，暂无其他当季配方可上榜。`;
   if (!matching) return `「${title}」暂未收录当季配方（配方版本 ${season}）。`;
   const { pages, slice } = pageSlice(rows, page);
@@ -379,10 +490,11 @@ async function rankReply(server, words, page) {
     };
   });
   const note = (excludedEquipment ? "已排除切糕装备。 " : "") + "回复序号看成本，发 上一页 / 下一页 翻页。";
+  const source = catalogSource(sources.rank, verifiedAt);
   return {
     text: [`【成本排行】${title} · ${tags.join(" · ")}`, ...listing.map(({ number, label, value, detail }) =>
-      `${number}. ${label} · ${value} · ${detail}`), note, sources.rank].join("\n"),
-    card: { type: "成本排行", title, tags, sections: [{ title: "每点精力预估利润", rows: listing }], note, source: sources.rank },
+      `${number}. ${label} · ${value} · ${detail}`), note, source].join("\n"),
+    card: { type: "成本排行", title, tags, sections: [{ title: "每点精力预估利润", rows: listing }], note, source },
     selections: slice.map(({ recipe }) => ({ command: "成本", args: [server, craftId(recipe)] })),
     pageContext: { command: "成本排行", server, name: words.join(" "), page, pages },
   };
@@ -393,11 +505,13 @@ const slotAliases = new Map([
   ["裤", "下装"], ["裤子", "下装"], ["腿", "下装"], ["鞋", "鞋子"], ["兵", "武器"],
 ]);
 
-function enchantCatalog() {
-  return cachedHistory("craft-current-enchants", 6 * 60 * minute, async () => {
-    const { season, entries: recipes } = await currentCraftRecipes(["founding", "tailoring"]);
-    const products = [...new Map(recipes.map((recipe) => [recipe.product, recipe])).values()];
+async function enchantCatalog() {
+  const { season, verifiedAt, revision, entries: recipes } = await currentCraftRecipes(["founding", "tailoring"]);
+  const entries = await cachedCraftAttributes("enchants", revision, async () => {
+    const products = [...new Map(recipes.filter(({ product }) => product.startsWith("5_"))
+      .map((recipe) => [recipe.product, recipe])).values()];
     const items = new Map((await inBatches(products.map((recipe) => recipe.product), 20, getItems)).flatMap((map) => [...map]));
+    if (items.size < products.length) throw new QueryError("附魔物品资料暂未完整同步，请稍后再试。");
     const enchants = products.flatMap((recipe) => {
       const item = items.get(recipe.product);
       const enchantId = item?.description?.match(/<ENCHANT\s+(\d+)>/iu)?.[1];
@@ -411,13 +525,18 @@ function enchantCatalog() {
       return Array.isArray(result) ? result : [result];
     })).flat();
     const byId = new Map(details.map((entry) => [String(entry?.ID), entry]));
-    return { season, entries: enchants.map((entry) => ({ ...entry, effect: byId.get(entry.enchantId) })) };
+    if (ids.some((id) => !byId.has(id))) throw new QueryError("附魔词条暂未完整同步，请稍后再试。");
+    return enchants.map(({ recipe, item, enchantId }) => ({
+      recipe: { name: recipe.name, type: recipe.type, icon: recipe.icon, quality: recipe.quality },
+      item, effect: byId.get(enchantId),
+    }));
   });
+  return { entries, season, verifiedAt };
 }
 
 async function enchantReply(server, words, page) {
   const search = words.map((word) => slotAliases.get(word) ?? word);
-  const { entries, season } = await enchantCatalog();
+  const { entries, season, verifiedAt } = await enchantCatalog();
   const matched = entries.filter(({ recipe, item, effect }) => search.every((word) =>
     [recipe.name, item.category, craftTypes.get(recipe.type), effect?.AttriName, ...Object.values(effect ?? {})].some((value) =>
       typeof value === "string" && normalName(value).includes(normalName(word)))));
@@ -434,10 +553,11 @@ async function enchantReply(server, words, page) {
   const title = words.join(" ") || "当季制作用附魔";
   const tags = [server, `当季配方版本 ${season}`, `第 ${page}/${pages} 页`, `共 ${matched.length} 项`];
   const note = "回复序号看交易行详情，发 上一页 / 下一页 翻页。";
+  const source = catalogSource(sources.enchant, verifiedAt);
   return {
     text: [`【交易行附魔】${title} · ${tags.join(" · ")}`, ...rows.map(({ label, value, detail, number }) =>
-      `${number}. ${label} · ${value} · ${detail}`), note, sources.enchant].join("\n"),
-    card: { type: "交易行附魔", title, tags, sections: [{ title: "当季附魔 · 价格 / 属性", rows }], note, source: sources.enchant },
+      `${number}. ${label} · ${value} · ${detail}`), note, source].join("\n"),
+    card: { type: "交易行附魔", title, tags, sections: [{ title: "当季附魔 · 价格 / 属性", rows }], note, source },
     selections: slice.map(({ item }) => ({ server, name: item.id })),
     pageContext: { command: "交易行附魔", server, name: words.join(" "), page, pages },
   };
