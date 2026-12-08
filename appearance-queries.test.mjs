@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { parseCommand, replyFor, resolveSelection } from "./commands.mjs";
+import { parseCommand, parseMessageCommand, replyFor, resolveSelection } from "./commands.mjs";
 import { publicAppearance } from "./game.mjs";
 import { renderCard } from "./cards.mjs";
 import { chatState, openState } from "./state.mjs";
@@ -17,6 +17,11 @@ test("appearance lookup handles aliases, corrected spelling and numbered alterna
     { name: "云旌望捷礼盒", display_name: "策二盒", min_price: 142000 },
     { name: "匣中鸣玉礼盒", display_name: "叽二盒", min_price: 220000 },
   ];
+  const variants = ["夕霞", "暮云", "苍烟", "霜天"].flatMap((color) =>
+    ["衣", "豪华", "黑发", "标准", "白发"].map((version, index) => ({
+      name: `绒雪狸梦·${color}·${version}`, display_name: `${color}拼好盒${version}`, min_price: 8000 + index * 100,
+    })));
+  catalog.push(...variants);
   const releaseRequests = [];
   t.mock.method(globalThis, "fetch", async (input, options) => {
     const url = new URL(input);
@@ -40,7 +45,8 @@ test("appearance lookup handles aliases, corrected spelling and numbered alterna
     if (url.pathname === "/api/appearances/period-changes") return Response.json({}, { status: 404 });
     assert.equal(url.pathname, "/api/appearances/grouped");
     const keyword = url.searchParams.get("keyword");
-    return Response.json({ groups: catalog.filter(({ name, display_name }) => [name, display_name].includes(keyword)) });
+    return Response.json({ groups: catalog.filter(({ name, display_name }) => [name, display_name].includes(keyword)
+      || (keyword === "绒雪狸梦" && name.startsWith("绒雪狸梦·"))) });
   });
   const ask = (text) => replyFor(parseCommand(text));
   for (const [input, name, original] of [
@@ -82,6 +88,38 @@ test("appearance lookup handles aliases, corrected spelling and numbered alterna
   assert.ok(weak.card?.title);
   assert.match(weak.text, /相似度较低/);
   assert.ok(weak.selections.length);
+
+  const groupMessage = (content) => parseMessageCommand({ kind: "group", rawEventType: "GROUP_MESSAGE_CREATE", content }, "app");
+  const recentResults = (reply) => ({ items: reply.selections, pageContext: reply.pageContext, expires: Date.now() + 60_000 });
+  for (const query of ["绒雪狸梦", "绒雪狸蒙"]) {
+    const firstPage = await replyFor(groupMessage(`物价 ${query}`));
+    assert.equal(firstPage.card.title, "绒雪狸梦·苍烟·标准");
+    assert.equal(firstPage.selections.length, 10);
+    assert.match(firstPage.text, /第 1\/2 页 · 共 19 项/);
+    assert.match(firstPage.text, /苍烟拼好盒豪华/);
+    const recent = recentResults(firstPage);
+    for (const message of ["2", "选 2", "第２个"]) {
+      const selected = resolveSelection(groupMessage(message), recent);
+      assert.equal(selected?.name, firstPage.selections[1].name);
+      assert.equal((await replyFor(selected)).card.title, selected.name);
+    }
+    assert.equal(resolveSelection(groupMessage("选 2"), { ...recent, expires: 0 }), null);
+    const secondPage = await replyFor(resolveSelection(groupMessage("下一页"), recent));
+    assert.match(secondPage.text, /第 2\/2 页/);
+    assert.equal(secondPage.selections.length, 9);
+    assert.deepEqual(new Set([firstPage.card.title, ...firstPage.selections.map(({ name }) => name),
+      ...secondPage.selections.map(({ name }) => name)]), new Set(variants.map(({ name }) => name)));
+    const last = resolveSelection(groupMessage("选9"), recentResults(secondPage));
+    assert.equal((await replyFor(last)).card.title, secondPage.selections[8].name);
+    assert.match((await replyFor(resolveSelection(groupMessage("下一页"), recentResults(secondPage)))).text, /共 2 页/);
+  }
+  const exactVariant = await ask("物价 绒雪狸梦·霜天·豪华");
+  assert.equal(exactVariant.card.title, "绒雪狸梦·霜天·豪华");
+  assert.equal(exactVariant.selections, undefined);
+  const firstTrend = await ask("外观走势 绒雪狸梦");
+  const secondTrend = await replyFor(resolveSelection(groupMessage("下一页"), recentResults(firstTrend)));
+  assert.equal(secondTrend.card.type, "外观走势");
+  assert.equal(secondTrend.selections.length, 9);
 
   const folder = await mkdtemp(join(tmpdir(), "tangdou-look-sub-"));
   t.after(() => rm(folder, { recursive: true, force: true }));

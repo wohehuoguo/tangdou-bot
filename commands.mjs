@@ -225,7 +225,11 @@ async function recruitQuery(args, context, settings) {
 
 function parseRegisteredCommand(normalized, settings) {
   if (/^(?:更新(?:\s*公告)?|公告)$/u.test(normalized)) return { command: "更新公告", args: [] };
-  if (/^[1-9]\d?$/.test(normalized) && Number(normalized) <= auctionPageSize) return { selection: Number(normalized) };
+  const number = normalized.normalize("NFKC").match(/^(?:选(?:择)?\s*([1-9]\d?)|第\s*([1-9]\d?)\s*[个项]|([1-9]\d?))$/u);
+  if (number) {
+    const selection = Number(number[1] ?? number[2] ?? number[3]);
+    if (selection <= auctionPageSize) return { selection };
+  }
   if (normalized === "上一页" || normalized === "下一页") return { pageDelta: normalized === "上一页" ? -1 : 1 };
   const [keyword, ...args] = normalized.split(/\s+/);
   if (keyword === "订阅" && args[0] === "交易行") {
@@ -349,7 +353,7 @@ export async function replyFor({ command, usage: example, server, name, page, pa
       } else if (handler === appearance) {
         const resolved = exactAppearance ? name : effectiveName(context, name);
         const quote = await appearance(canonical, resolved, { approximate: !exactAppearance });
-        reply = addAppearanceOptions(await addAppearancePriceDetails(context, quote), canonical);
+        reply = addAppearanceOptions(await addAppearancePriceDetails(context, quote), canonical, { page });
       } else if (handler === auctionStones) {
         const explicit = mode === "optional-server" && name
           ? await canonicalServer(context, name, { allowJx3Api: false }) : null;

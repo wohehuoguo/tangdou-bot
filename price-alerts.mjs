@@ -50,7 +50,7 @@ async function prepareAppearanceSubscription(args, context, exactAppearance) {
   const price = hero ? `${hero.label} ${hero.value}` : "暂无在售报价";
   if (quote.appearanceMatch) {
     const { alternatives, weaker } = quote.appearanceMatch;
-    const candidates = [{ name: title }, ...alternatives];
+    const candidates = [{ name: title }, ...alternatives.slice(0, 9)];
     const rows = candidates.map((candidate, index) => {
       const label = candidate.label && candidate.label !== candidate.name ? `（${candidate.label}）` : "";
       return `${index + 1}. ${candidate.name}${label}${index === 0 ? " · " + price : ""}`;

@@ -1,6 +1,6 @@
 import { credential, roleProviderHint } from "./config.mjs";
 import { calendarDay } from "./state.mjs";
-import { appearanceKey, appearanceTerms, editDistance, rankAppearances } from "./appearance-search.mjs";
+import { appearanceCandidateLimit, appearanceKey, appearanceTerms, editDistance, rankAppearances } from "./appearance-search.mjs";
 import { professionFor } from "./professions.mjs";
 import { matchesStoneEquipment, parseStoneEquipmentQuery } from "./stone-search.mjs";
 
@@ -937,9 +937,9 @@ export function appearancePeriod(name) {
   });
 }
 
-async function getAppearanceGroups(name) {
+async function getAppearanceGroups(name, limit = 6) {
   const url = new URL("/api/appearances/grouped", publicAppearanceSite);
-  url.search = new URLSearchParams({ keyword: name, page: "1", page_size: "6", lowest_n: "4" });
+  url.search = new URLSearchParams({ keyword: name, page: "1", page_size: String(limit), lowest_n: "4" });
   const response = await fetchJson(url).catch(() => null);
   return Array.isArray(response?.groups) ? response.groups.filter((row) => typeof row?.name === "string") : [];
 }
@@ -969,7 +969,7 @@ function formatAppearanceGroup(found) {
 
 async function requestPublicAppearance(name) {
   const key = appearanceKey(name);
-  const groups = await getAppearanceGroups(name);
+  const groups = await getAppearanceGroups(name, appearanceCandidateLimit);
   const matches = groups.filter((row) => [row.name, row.display_name].some((value) => typeof value === "string" && appearanceKey(value) === key));
   const direct = matches.find((row) => appearanceKey(row.name) === key) ?? (matches.length === 1 ? matches[0] : null);
   if (direct) return formatAppearanceGroup(direct);
@@ -1001,22 +1001,36 @@ export async function appearance(server, name, { approximate = true } = {}) {
   if (!appearanceKey(name)) return { text: "请发「外观 外观名或别名」。" };
   const token = server ? credential("JX3API_TOKEN") : "";
   const first = await cachedAppearance(server, name, token);
-  if (first?.card || !approximate) return first;
+  if (!approximate) {
+    if (!first?.card || appearanceKey(first.card.title) === appearanceKey(name)) return first;
+    const exact = await publicAppearance(name);
+    return exact?.card && appearanceKey(exact.card.title) === appearanceKey(name)
+      ? exact : { text: `暂未找到「${name}」的可用外观报价。` };
+  }
+  if (first?.card && (!token || appearanceKey(first.card.title) === appearanceKey(name))) return first;
   const index = await getAppearanceIndex().catch(() => []);
-  const ranked = rankAppearances(name, index, first?.appearanceCandidates);
-  for (const candidate of ranked.slice(0, 4)) {
-    const reply = await cachedAppearance(server, candidate.name, token).catch(() => null);
-    if (!reply?.card) continue;
-    const others = ranked.filter(({ name }) => name !== candidate.name);
+  const fallback = token ? await publicAppearance(name).catch(() => null) : null;
+  if (fallback?.card && !first?.card) return fallback;
+  if (fallback?.card && appearanceKey(fallback.card.title) === appearanceKey(first.card.title)) return first;
+  const ranked = rankAppearances(name, index, first?.appearanceCandidates ?? fallback?.appearanceCandidates);
+  const best = ranked[0]?.score ?? Infinity;
+  const relevant = ranked.filter(({ score }) => score < 60 && score <= best + 10);
+  const candidates = relevant.length > 1 ? relevant : ranked.slice(0, 4);
+  const suggested = first?.card ? { name: first.card.title, score: ranked.find((entry) => entry.name === first.card.title)?.score ?? best } : null;
+  const choices = suggested ? [suggested] : candidates.slice(0, 4);
+  for (const candidate of choices) {
+    const reply = suggested ? first : await cachedAppearance(server, candidate.name, token).catch(() => null);
+    if (!reply?.card || appearanceKey(reply.card.title) !== appearanceKey(candidate.name)) continue;
+    const others = candidates.filter(({ name }) => appearanceKey(name) !== appearanceKey(candidate.name));
     if (others.length < 3 && candidate.score < 60) {
       const related = rankAppearances(candidate.label || candidate.name, index);
       const seen = new Set([candidate.name, ...others.map(({ name }) => name)]);
       others.push(...related.filter(({ name, score }) => !seen.has(name) && score < 60));
     }
-    const alternatives = others.slice(0, 3);
-    return { ...reply, appearanceMatch: { query: name, alternatives, weaker: candidate.score >= 60 } };
+    return { ...reply, appearanceMatch: { query: name, alternatives: others.slice(0, appearanceCandidateLimit),
+      weaker: candidate.score >= 60 } };
   }
-  return first;
+  return relevant.length ? { ...first, appearanceMatch: { query: name, alternatives: relevant, weaker: false } } : first;
 }
 
 function cachedAppearance(server, name, token) {

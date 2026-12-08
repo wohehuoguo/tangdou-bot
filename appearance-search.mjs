@@ -101,6 +101,24 @@ function fallbackScore(query, term, characters) {
   return 110 + distance / longer * 24 + Math.abs(query.length - term.length) * 0.6 - Math.min(overlap, 8);
 }
 
+export const appearanceCandidateLimit = 48;
+export const appearanceChoicePageSize = 10;
+
+function familyScore(query, name) {
+  const [head, ...rest] = name.split(/[·・]/u);
+  const family = appearanceKey(head);
+  if (!rest.length || family.length < 3 || query.length < 3) return Infinity;
+  if (query === family) return 8;
+  if (Math.abs(family.length - query.length) <= 1 && editDistance(query, family) === 1) return 24;
+  return Infinity;
+}
+
+function variantOrder(name) {
+  const variant = name.split(/[·・]/u).at(-1)?.trim();
+  const index = ["标准", "豪华", "衣", "白发", "黑发"].indexOf(variant);
+  return index < 0 ? 5 : index;
+}
+
 export function rankAppearances(query, entries, upstream = []) {
   const key = appearanceKey(query);
   if (!key) return [];
@@ -108,11 +126,14 @@ export function rankAppearances(query, entries, upstream = []) {
   const ranked = new Map();
   for (const entry of [...entries, ...upstream]) {
     const terms = entry.terms ?? appearanceTerms(entry.name, [entry.label]);
-    let score = Math.min(...terms.map((term) => scoreTerm(key, term, characters)));
+    let score = Math.min(familyScore(key, entry.name), ...terms.map((term) => scoreTerm(key, term, characters)));
     if (!Number.isFinite(score) && entry.suggested) score = 95;
     if (!Number.isFinite(score)) continue;
     const previous = ranked.get(entry.name);
-    if (!previous || score < previous.score) ranked.set(entry.name, { name: entry.name, label: entry.label, score });
+    if (!previous || score < previous.score || score === previous.score && previous.label === previous.name
+      && entry.label && entry.label !== entry.name) {
+      ranked.set(entry.name, { name: entry.name, label: entry.label, score });
+    }
   }
   if (!ranked.size) {
     for (const entry of entries) {
@@ -123,5 +144,6 @@ export function rankAppearances(query, entries, upstream = []) {
       if (!previous || score < previous.score) ranked.set(entry.name, { name: entry.name, label: entry.label, score });
     }
   }
-  return [...ranked.values()].sort((a, b) => a.score - b.score || a.name.localeCompare(b.name, "zh-CN")).slice(0, 7);
+  return [...ranked.values()].sort((a, b) => a.score - b.score || variantOrder(a.name) - variantOrder(b.name)
+    || a.name.localeCompare(b.name, "zh-CN")).slice(0, appearanceCandidateLimit);
 }

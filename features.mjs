@@ -1,6 +1,7 @@
 import { appearance, appearancePeriod, appearanceReleasePrice, dayTimestamp, getMainlandServers, loginStatus, onlineRecords, priceChange, publicAppearance, yuan } from "./game.mjs";
 import { aliasKey, calendarDay, changeChat, chatState, mayManage, memberKey } from "./state.mjs";
 import { resolveServer } from "./upstream.mjs";
+import { appearanceChoicePageSize } from "./appearance-search.mjs";
 
 const maxName = 60;
 
@@ -146,24 +147,34 @@ export async function addAppearancePriceDetails(context, reply) {
   };
 }
 
-export function addAppearanceOptions(reply, server, trend = false) {
-  if (!reply?.card || !reply.appearanceMatch) return reply;
+export function addAppearanceOptions(reply, server, { trend = false, page = 1 } = {}) {
+  if (!reply?.appearanceMatch) return reply;
   const { query, alternatives, weaker } = reply.appearanceMatch;
-  const lead = weaker ? `「${query}」相似度较低，请核对下面的外观名` : `「${query}」的最接近结果`;
-  const question = alternatives.length ? "还想查其他近似结果吗？回复下面的序号。" : "想查其他外观？发「外观 关键词」。";
-  const labels = alternatives.map(({ name, label }, index) => `${index + 1}. ${name}${label && label !== name ? `（${label}）` : ""}`);
-  const selections = alternatives.map(({ name }) => trend
+  const pages = Math.ceil(alternatives.length / appearanceChoicePageSize);
+  if (pages && (page < 1 || page > pages)) return { text: `外观候选共 ${pages} 页，发「上一页」或「下一页」翻页。` };
+  const start = (page - 1) * appearanceChoicePageSize;
+  const visible = alternatives.slice(start, start + appearanceChoicePageSize);
+  const lead = weaker ? `「${query}」相似度较低，请核对下面的外观名`
+    : reply.card ? `「${query}」的最接近结果` : `「${query}」的近似外观`;
+  const pageHint = pages > 1 ? ` 第 ${page}/${pages} 页 · 共 ${alternatives.length} 项，可发「上一页」或「下一页」。` : "";
+  const question = visible.length ? `${reply.card ? "还想查其他近似结果吗？" : ""}回复序号选择。${pageHint}`
+    : "想查其他外观？发「外观 关键词」。";
+  const labels = visible.map(({ name, label }, index) => `${index + 1}. ${name}${label && label !== name ? `（${label}）` : ""}`);
+  const selections = visible.map(({ name }) => trend
     ? { command: "外观走势", args: [name], exactAppearance: true }
     : { command: "外观", server, name, exactAppearance: true });
+  const pageContext = pages > 1 ? (trend
+    ? { command: "外观走势", args: [query], page, pages }
+    : { command: "外观", server, name: query, page, pages }) : undefined;
   return {
     ...reply,
     text: [lead, reply.text, question, ...labels].filter(Boolean).join("\n"),
-    card: { ...reply.card, appearanceOptions: { lead, question, labels } },
-    selections,
+    card: reply.card ? { ...reply.card, appearanceOptions: { lead, question, labels } } : undefined,
+    selections, pageContext,
   };
 }
 
-export async function appearanceFeatures(command, args, context, _settings, exactAppearance = false) {
+export async function appearanceFeatures(command, args, context, _settings, exactAppearance = false, { page } = {}) {
   if (command === "提交外观别名") {
     if (!context) return "请在 QQ 会话中提交别名。";
     if (args.length < 2 || args[0].length > 24) return "用法 提交外观别名 我的简称 外观全名";
@@ -203,7 +214,7 @@ export async function appearanceFeatures(command, args, context, _settings, exac
   const name = exactAppearance ? input : effectiveName(context, input);
   const quote = await appearance("", name, { approximate: !exactAppearance });
   const trend = await appearanceTrend(quote, context);
-  if (!trend) return quote;
+  if (!trend) return addAppearanceOptions(quote, "", { trend: true, page });
   const { name: title, chart, chartUnit, chartTitle, chartCaption, chartSummary, rowsTitle, missing } = trend;
   const rows = chart.slice(-7).reverse().map(({ time, value }) => ({ label: calendarDay(time * 1000), value: yuan(Math.round(value * 100)) }));
   const source = "JX3QAQ · 万宝楼公开行情";
@@ -214,7 +225,7 @@ export async function appearanceFeatures(command, args, context, _settings, exac
       chart: chart.length >= 2 ? chart : [], chartUnit, chartTitle, chartCaption, chartSummary, source,
     },
     appearanceMatch: quote.appearanceMatch,
-  }, "", true);
+  }, "", { trend: true, page });
 }
 
 const rankDay = () => calendarDay(Date.now() - 6 * 86_400_000);
