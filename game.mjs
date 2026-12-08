@@ -45,7 +45,7 @@ const quotes = new Map();
 const itemMetadata = new Map();
 const historyRequests = new Map();
 
-class QueryError extends Error {}
+export class QueryError extends Error {}
 
 const normalizedName = (name) => name.normalize("NFKC").replace(/\s+/g, "").replace(/^\[|\]$/g, "");
 
@@ -93,10 +93,10 @@ export function cachedHistory(key, ttl, read) {
   return result;
 }
 
-export async function fetchJson(url, init = {}, { timeout = 3500, retryTimeout = 4000 } = {}) {
+async function fetchResource(url, init, { timeout = 3500, retryTimeout = 4000 }, accept, read) {
   async function request(timeout, reconnect) {
     const headers = new Headers(init.headers);
-    headers.set("Accept", "application/json");
+    headers.set("Accept", accept);
     if (reconnect) headers.set("Connection", "close");
     const response = await fetch(url, { ...init, headers, signal: AbortSignal.timeout(timeout) });
     if (!response.ok) {
@@ -105,7 +105,7 @@ export async function fetchJson(url, init = {}, { timeout = 3500, retryTimeout =
       error.status = response.status;
       throw error;
     }
-    return response.json();
+    return read(response);
   }
   if (init.method && init.method !== "GET") return request(7000, false);
   try {
@@ -114,6 +114,14 @@ export async function fetchJson(url, init = {}, { timeout = 3500, retryTimeout =
     if (!["TimeoutError", "TypeError"].includes(error.name) && ![502, 503, 504].includes(error.status)) throw error;
     return request(retryTimeout, true);
   }
+}
+
+export function fetchJson(url, init = {}, timeouts = {}) {
+  return fetchResource(url, init, timeouts, "application/json", (response) => response.json());
+}
+
+export function fetchBytes(url, { accept = "application/octet-stream", ...timeouts } = {}) {
+  return fetchResource(url, {}, timeouts, accept, (response) => response.arrayBuffer());
 }
 
 export function getMarketGateways() {

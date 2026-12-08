@@ -38,8 +38,12 @@ test("craft commands price NPC materials and expected outputs, rank by energy, a
   };
   // The production mirror uses GB18030. Only IDs and numeric fields need to match the index.
   const asciiTable = (rows) => table(rows.map((row) => ({ ...row, Name: "Recipe " + row.ID }))).replaceAll("未知", "Unknown");
+  let recipeReads = 0;
+  let mirrorReads = 0;
+  let refReads = 0;
+  const revision = "a".repeat(40);
   t.mock.method(globalThis, "fetch", async (input, init) => {
-    const { pathname, searchParams } = new URL(input);
+    const { hostname, pathname, searchParams } = new URL(input);
     if (pathname === "/api/platform/setting/gateways") return Response.json({
       code: 1, data: { list: [{ zone_id: "one", servers: [{ server_name: "梦江南", server_id: "gate0502" }] }] },
     });
@@ -47,7 +51,24 @@ test("craft commands price NPC materials and expected outputs, rank by energy, a
       const type = names.find((name) => name.toLowerCase() === searchParams.get("type"));
       return Response.json(catalog[type]);
     }
+    if (pathname.endsWith("/info/refs")) {
+      refReads++;
+      assert.equal(init.headers.get("Accept"), "application/x-git-upload-pack-advertisement");
+      return new Response(`003d${revision} refs/heads/main\n`);
+    }
     if (pathname.endsWith(".tab")) {
+      if (pathname.endsWith("/MedicineDisplay.tab")) {
+        if (hostname === "raw.githubusercontent.com") {
+          recipeReads++;
+          assert.equal(init.headers.get("Connection"), recipeReads % 2 === 0 ? "close" : null);
+          if (recipeReads % 2) throw new DOMException("download timed out", "TimeoutError");
+          throw new TypeError("connection reset");
+        }
+        assert.equal(hostname, "cdn.jsdelivr.net");
+        assert.ok(pathname.includes("@" + revision + "/"));
+        mirrorReads++;
+        if (mirrorReads === 1) return new Response(null, { status: 404 });
+      }
       const type = pathname.match(/\/(Cooking|Medicine|Founding|Tailoring|Furniture)(?:Display)?\.tab$/u)[1];
       return new Response(asciiTable(catalog[type]));
     }
@@ -80,7 +101,11 @@ test("craft commands price NPC materials and expected outputs, rank by energy, a
   assert.match(cost.text, /可商店购买的原料 · 10金 · 2 个 · 单价 5金 · NPC 金币价/);
   assert.match(cost.text, /预计 2\.5 个/);
   assert.match((await run("成本 双梦 缺货药剂")).text, /缺报价原料 · 缺报价.*近 48 小时无报价样本/);
+  assert.match((await run("成本排行 双梦")).text, /当季配方表暂时下载失败/);
   const rank = await run("成本排行 双梦");
+  assert.equal(recipeReads, 4);
+  assert.equal(mirrorReads, 2);
+  assert.equal(refReads, 1);
   assert.match(rank.text, /当季配方版本 9/);
   assert.doesNotMatch(rank.text, /风语|无赛季烹饪|旧赛季家具/);
   assert.match(rank.text, /缺报价 1 条/);

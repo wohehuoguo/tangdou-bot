@@ -1,9 +1,12 @@
 import { canonicalServer } from "./features.mjs";
-import { auctionHourlyQuotes, auctionPageSize, cachedHistory, compactCoin, dateLabel, fetchJson, getItems } from "./game.mjs";
+import { QueryError, auctionHourlyQuotes, auctionPageSize, cachedHistory, compactCoin, dateLabel, fetchBytes, fetchJson, getItems } from "./game.mjs";
 import { chatState } from "./state.mjs";
 
 const box = "https://node.jx3box.com";
-const recipeTables = "https://raw.githubusercontent.com/HornCopper/Inkar-Suki/HEAD/src/assets/source/jx3/tabs/recipe/";
+const recipeRepo = "HornCopper/Inkar-Suki";
+const recipeDir = "src/assets/source/jx3/tabs/recipe/";
+const recipeTables = `https://raw.githubusercontent.com/${recipeRepo}/refs/heads/main/${recipeDir}`;
+const recipeRefs = `https://github.com/${recipeRepo}.git/info/refs?service=git-upload-pack`;
 const craftTypes = new Map([
   ["cooking", "烹饪"], ["medicine", "制药"], ["founding", "铸造"], ["tailoring", "缝纫"], ["furniture", "梓匠"],
 ]);
@@ -50,10 +53,27 @@ function recipeIndex(type) {
   });
 }
 
+function recipeRevision() {
+  return cachedHistory("craft-recipe-revision", 5 * minute, async () => {
+    const bytes = await fetchBytes(recipeRefs, { accept: "application/x-git-upload-pack-advertisement" });
+    const revision = new TextDecoder().decode(bytes).match(/([0-9a-f]{40}) refs\/heads\/main(?:\n|\0)/u)?.[1];
+    if (!revision) throw new Error("recipe mirror revision unavailable");
+    return revision;
+  });
+}
+
 async function readRecipeTable(name) {
-  const response = await fetch(new URL(name + ".tab", recipeTables), { signal: AbortSignal.timeout(6000) });
-  if (!response.ok) throw new Error("recipe table unavailable");
-  const [header, ...lines] = new TextDecoder("gb18030").decode(await response.arrayBuffer()).split(/\r?\n/u);
+  const file = name + ".tab";
+  const data = await fetchBytes(new URL(file, recipeTables), { timeout: 3500, retryTimeout: 4500 })
+    .catch(async (error) => {
+      if (error.status && ![502, 503, 504].includes(error.status)) throw error;
+      const revision = await recipeRevision();
+      return fetchBytes(`https://cdn.jsdelivr.net/gh/${recipeRepo}@${revision}/${recipeDir}${file}`);
+    })
+    .catch((error) => {
+      throw new QueryError("当季配方表暂时下载失败，请稍后重试。", { cause: error });
+    });
+  const [header, ...lines] = new TextDecoder("gb18030").decode(data).split(/\r?\n/u);
   const columns = header.replace(/^\uFEFF/u, "").split("\t");
   if (columns[0] !== "ID" || !columns.includes("Name")) throw new Error("invalid recipe table");
   const rows = new Map();
