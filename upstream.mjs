@@ -278,8 +278,9 @@ async function officialListing(id) {
   const response = await fetchJson(endpoint(officialMarketOrigin, "/api/buyer/goods/list", {
     goods_type: 2, consignment_id: id, page: 1, size: 5,
   }), {}, { timeout: 1800, retryTimeout: 1700 });
-  if (response.code !== 1) return undefined;
-  return response.data?.list?.find((item) => String(item.consignment_id) === String(id));
+  if (response.code !== 1 || !Array.isArray(response.data?.list)) throw new Error("invalid official listing response");
+  return response.data.list.find(({ consignment_id: value }) =>
+    value === id || Number.isSafeInteger(value) && String(value) === id);
 }
 
 function marketRoleRow({ item, matched }, official, summary, labels) {
@@ -301,6 +302,40 @@ function marketRoleRow({ item, matched }, official, summary, labels) {
   const crawled = Number(item.crawled_ts);
   const sample = Number.isFinite(crawled) && crawled > 0 && crawled < 1e11 ? `采样 ${dateLabel(crawled)}` : "";
   return { label, value, detail: [detail, sample].filter(Boolean).join(" · "), info, found, highlights, collection };
+}
+
+function marketAppearanceSummaries(ids) {
+  return fetchJson(endpoint(marketOrigin, "/api/roles/appearance-summaries"), {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids }),
+  }).catch(() => ({}));
+}
+
+function marketReply(type, title, filters, rows, source) {
+  const text = [`【${type}】${title}`, ...rows.map((row) => [
+    `${row.label} · ${row.value}`, row.info,
+    row.found.length && `筛中 ${row.found.join("、")}`,
+    row.highlights.length ? `外观 ${row.highlights.join("、")}` : row.collection && `外观收集 ${row.collection}`,
+    row.detail,
+  ].filter(Boolean).join("\n")), source].join("\n\n");
+  return { text, card: { type, title, filters, rows, source } };
+}
+
+export async function marketListing(id) {
+  const official = await officialListing(id).catch(() => null);
+  if (official === null) return "万宝楼官方查询暂不可用，请稍后再试。";
+  if (!official || !(await getMainlandServers()).has(official.server_name)) {
+    return `未找到寄售编号「${id}」的国服角色，请核对编号及商品是否仍在寄售。`;
+  }
+  const state = { 3: "公示中", 5: "在售" }[Number(official.state)];
+  const price = Number(official.single_unit_price);
+  if (!state || !(price > 0 && Number.isSafeInteger(price))) return `寄售编号「${id}」暂无公开报价，请以万宝楼显示为准。`;
+  const attrs = official.attrs;
+  const item = { consignment_id: id, server_name: official.server_name, price,
+    sect: attrs?.role_sect, shape: attrs?.role_shape, camp: attrs?.role_camp };
+  const summaries = await marketAppearanceSummaries([id]);
+  const row = marketRoleRow({ item, matched: [] }, official, summaries?.[id], new Map());
+  const source = row.highlights.length ? "万宝楼官方报价 · 外观摘要来自 JX3QAQ" : "万宝楼官方 · 以商品实时状态为准";
+  return marketReply("万宝楼寄售详情", state, [state], [row], source);
 }
 
 export async function marketSearch({ sect, budget, shape, looks }) {
@@ -336,17 +371,8 @@ export async function marketSearch({ sect, budget, shape, looks }) {
   const ids = selected.map(({ item }) => String(item.consignment_id));
   const [official, summaries] = await Promise.all([
     Promise.all(ids.map((id) => officialListing(id).catch(() => undefined))),
-    fetchJson(endpoint(marketOrigin, "/api/roles/appearance-summaries"), {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids }),
-    }).catch(() => ({})),
+    marketAppearanceSummaries(ids),
   ]);
   const rows = selected.map((entry, index) => marketRoleRow(entry, official[index], summaries?.[ids[index]], labels));
-  const source = "JX3QAQ 在售采样 · 资历来自万宝楼 · 以商品实时状态为准";
-  const text = [`【万宝楼在售】${title}`, ...rows.map((row) => [
-    `${row.label} · ${row.value}`, row.info,
-    row.found.length && `筛中 ${row.found.join("、")}`,
-    row.highlights.length ? `外观 ${row.highlights.join("、")}` : row.collection && `外观收集 ${row.collection}`,
-    row.detail,
-  ].filter(Boolean).join("\n")), source].join("\n\n");
-  return { text, card: { type: "万宝楼在售", title, filters, rows, source } };
+  return marketReply("万宝楼在售", title, filters, rows, "JX3QAQ 在售采样 · 资历来自万宝楼 · 以商品实时状态为准");
 }

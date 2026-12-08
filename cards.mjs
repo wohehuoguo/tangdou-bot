@@ -1167,7 +1167,7 @@ function renderAccountMarket(card) {
     const info = wrapLines(measure, row.info, widthInside, 2, 18);
     const lookLines = [
       row.found.length && { label: "符合筛选", names: row.found },
-      row.highlights.length && { label: "其他外观", names: row.highlights },
+      row.highlights.length && { label: row.found.length ? "其他外观" : "收录外观", names: row.highlights },
       !row.highlights.length && row.collection && { label: "外观收集", names: [row.collection] },
     ].filter(Boolean).flatMap(({ label, names }) => wrapLines(measure, `${label}  ${names.join("、")}`, widthInside, 3, 17)
       .map((text) => ({ text, matched: label === "符合筛选" })));
@@ -1181,7 +1181,7 @@ function renderAccountMarket(card) {
   ctx.fillRect(0, 0, width, height);
   box(ctx, margin, 14, panelWidth, headerHeight - 26, 14, colors.paper);
   box(ctx, margin + 3, 33, 5, 38, 3, colors.accent);
-  text(ctx, "万宝楼在售", inset, 25, { size: 31, width: widthInside, color: colors.ink, weight: 700 });
+  text(ctx, card.type, inset, 25, { size: 31, width: widthInside, color: colors.ink, weight: 700 });
   filterLines.forEach((value, index) => text(ctx, value, inset, 62 + index * 24, { size: 18, width: widthInside, color: colors.muted }));
   let y = headerHeight;
   for (const { row, info, lookLines, height } of sections) {
@@ -1202,6 +1202,55 @@ function renderAccountMarket(card) {
     y += height + marketGap;
   }
   text(ctx, card.source, inset, y + 4, { size: 15, width: widthInside, color: colors.muted });
+  return canvas.encode("png");
+}
+
+async function renderConsumables(card) {
+  const colors = marketTheme;
+  const allRows = card.groups.flatMap(({ columns }) => columns.flat());
+  const icons = new Map(await Promise.all([...new Set(allRows.map(({ icon }) => icon).filter(Boolean))]
+    .map(async (icon) => [icon, await itemImage(icon)])));
+  const measure = createCanvas(1, 1).getContext("2d");
+  const columnGap = 24;
+  const columnWidth = (right - inset - (card.columns.length - 1) * columnGap) / card.columns.length;
+  const layouts = card.groups.map(({ title, columns }) => {
+    const entries = columns.map((rows) => rows.map((row) => {
+      const lines = wrapLines(measure, row.effect, columnWidth - 40, 2, 16);
+      return { row, lines, height: 31 + 19 * lines.length };
+    }));
+    const height = 42 + Math.max(...entries.map((rows) => rows.reduce((sum, row) => sum + row.height, 0))) + 4;
+    return { title, entries, height };
+  });
+  const height = marketHeaderHeight + 45 + layouts.reduce((sum, group) => sum + group.height + marketGap, 0) + 37;
+  const canvas = createCanvas(width, height);
+  const ctx = canvas.getContext("2d");
+  ctx.textBaseline = "top";
+  ctx.fillStyle = colors.background;
+  ctx.fillRect(0, 0, width, height);
+  marketHeader(ctx, card);
+  card.columns.forEach((label, index) => text(ctx, label, inset + index * (columnWidth + columnGap),
+    marketHeaderHeight + 9, { size: 21, width: columnWidth, weight: 700, color: colors.accent }));
+  let y = marketHeaderHeight + 45;
+  for (const { title, entries, height } of layouts) {
+    box(ctx, margin, y, panelWidth, height, 12, colors.paper);
+    sectionTitle(ctx, title, inset, y + 10, right - inset);
+    entries.forEach((rows, index) => {
+      const x = inset + index * (columnWidth + columnGap);
+      let top = y + 39;
+      for (const { row, lines, height } of rows) {
+        line(ctx, x, top, x + columnWidth, colors.rule);
+        itemFrame(ctx, icons.get(row.icon), x, top + 9, 28, row.quality);
+        text(ctx, row.label, x + 38, top + 6, { size: 18, width: columnWidth - 38,
+          color: qualityColors[row.quality] ?? colors.ink, weight: 600 });
+        lines.forEach((lineText, rowIndex) => text(ctx, lineText, x + 38, top + 27 + rowIndex * 19,
+          { size: 16, width: columnWidth - 38, color: colors.blue }));
+        top += height;
+      }
+    });
+    y += height + marketGap;
+  }
+  text(ctx, card.source, inset, y + 6, { size: 15, width: right - inset - 100, color: colors.muted });
+  text(ctx, "糖豆包", right, y + 6, { size: 15, width: 90, color: colors.accent, align: "right" });
   return canvas.encode("png");
 }
 
@@ -1264,7 +1313,8 @@ export async function renderCard(card) {
   if (card.announcementBody) return renderAnnouncement(card);
   if (card.type === "功能列表") return renderFunctionMenu(card);
   if (card.type === "扫雷") return renderMinefield(card);
-  if (card.type === "万宝楼在售") return renderAccountMarket(card);
+  if (["万宝楼在售", "万宝楼寄售详情"].includes(card.type)) return renderAccountMarket(card);
+  if (card.type === "小药") return renderConsumables(card);
   if (card.sections && ["成本", "成本排行", "交易行附魔"].includes(card.type)) return renderCraftMarket(card);
   if (card.type === "抓马" && card.brief) return renderHorseBrief(card);
   if (["交易行", "交易行详情", "外观价格", "外观走势"].includes(card.type)) return renderMarketCard(card);

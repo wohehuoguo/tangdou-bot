@@ -11,13 +11,14 @@ import { functionMenu } from "./menu.mjs";
 import { announcementDetail, latestAnnouncement } from "./announcements.mjs";
 import { minefieldActions, minefieldShortcut, playMinefield } from "./minefield.mjs";
 import { editDistance } from "./appearance-search.mjs";
-import { craftCommand, craftCommands } from "./craft.mjs";
+import { consumables, craftCommand, craftCommands } from "./craft.mjs";
 
 const usage = [
   "【糖豆包 · 剑网3查询】",
   "交易行 双梦 五行石 · 交易行走势 双梦 五行石（六级） · 发序号看详情",
   "交易行瑰石 双梦 · 交易行瑰石 双梦 长歌牌子 · 交易行瑰石 双梦 莫问会无琴",
   "交易行附魔 双梦 帽子 · 成本 双梦 馅料 · 成本排行 双梦 烹饪",
+  "小药 · 小药 小吃 · 小药 制药",
   "外观 狐金 · 外观比价 狐金 六红 · 外观走势 狐金",
   "外观识别（同条消息附带可读名称的截图）· 提交外观别名 简称 全名",
   "开服 双梦 · 全区开服 · 设置默认区服 双梦 · 服务器别名",
@@ -25,7 +26,7 @@ const usage = [
   "属性 双梦 角色名或ID · 装备 双梦 角色名或ID PVE · 名片 双梦 角色名或ID",
   "金价 双梦 · 奇遇 白日梦 · 日常 · PVP · PVE",
   "更新 · 公告 · 更新公告 · 维护公告 · 版本公告",
-  "万宝楼 纯阳 成男 五红 80000 · 蹲号 纯阳 1000 · 订阅开服 双梦 · 订阅列表",
+  "万宝楼 纯阳 成男 五红 80000 · 万宝楼 寄售编号 · 蹲号 纯阳 1000 · 订阅开服 双梦 · 订阅列表",
   "订阅外观 狐金 20000元 · 订阅交易行 双梦 五行石（六级） 600金",
   "抓马 双梦 · 全服抓马 的卢 1 · 订阅 抓马 · 订阅 的卢 · 退订 抓马",
   "招募 双梦 洛阳之战 · 开团 周六大战 · 报名 奶秀 角色名 · 团队助手",
@@ -83,6 +84,7 @@ const extras = new Map([
   ...teamCommands.map((name) => [name, teams]),
   ["万宝楼", (_command, args, context) => marketCommand(args, context)],
   ...craftCommands.map((name) => [name, craftCommand]),
+  ["小药", (_command, args) => consumables(args)],
   ["奇遇", (_command, args) => args.length ? adventureGuide(args.join(" ")) : "用法 奇遇 白日梦"],
   ["试炼秒伤", (_command, args) => trialDamage(args)],
   ...["日常", "PVP", "PVE"].map((name) => [name, (command) => daily(command)]),
@@ -105,7 +107,7 @@ const commandExamples = new Map([
   ["在线", "双梦 角色名"], ["装备", "双梦 角色名"], ["名片", "双梦 角色名"], ["属性", "双梦 角色名"],
   ["开团", "周六大战"], ["报名", "奶花 角色名"], ["绑定角色", "双梦 角色名"],
   ["订阅开服", "双梦"], ["订阅交易行", "双梦 五行石（六级） 600金"], ["取消订阅", "订阅编号"],
-  ["成本", "双梦 馅料"], ["成本排行", "双梦 烹饪"], ["交易行附魔", "双梦 帽子"],
+  ["成本", "双梦 馅料"], ["成本排行", "双梦 烹饪"], ["小药", "制药"], ["交易行附魔", "双梦 帽子"],
   ["试炼秒伤", "20"],
 ]);
 const knownTypos = new Map([

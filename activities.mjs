@@ -4,7 +4,7 @@ import { canonicalServer, effectiveName } from "./features.mjs";
 import { describeHorseSubscription, horseFilter, horseTopic, isHorseSubscription, prepareHorseSubscription } from "./horses.mjs";
 import { describePriceSubscription, isPriceSubscription, preparePriceSubscription } from "./price-alerts.mjs";
 import { chatKey, changeChat, chatState, mayManage } from "./state.mjs";
-import { describeListing, marketSearch, resolveServer, searchListings } from "./upstream.mjs";
+import { describeListing, marketListing, marketSearch, resolveServer, searchListings } from "./upstream.mjs";
 import { professionFor } from "./professions.mjs";
 
 const code = () => randomBytes(4).toString("hex");
@@ -20,11 +20,17 @@ function marketFilter(args) {
   return { sect, budget, shape };
 }
 
-const marketUsage = "发「万宝楼 纯阳 成男 夜斩白 五红 一代黑 80000」。门派、体型、外观和最高价均可省略，顺序不限，价格单位为元。";
+const marketUsage = "发「万宝楼 纯阳 成男 夜斩白 五红 一代黑 80000」。门派、体型、外观和最高价均可省略，顺序不限，价格单位为元。也可发「万宝楼 寄售编号」直接查号。";
 
 export function marketCommand(args, context) {
+  const words = args.flatMap((arg) => arg.normalize("NFKC").split(/[,、]+/)).filter(Boolean);
+  const id = words.find((word) => /^\d{10,}$/.test(word));
+  if (id) {
+    if (words.length !== 1 || !/^\d{12,22}$/.test(id)) return "请发「万宝楼 寄售编号」，只填写该商品的完整数字编号。";
+    return marketListing(id);
+  }
   const filter = { looks: [] };
-  for (const word of args.flatMap((arg) => arg.normalize("NFKC").split(/[,、]+/)).filter(Boolean)) {
+  for (const word of words) {
     const shape = word === "成南" ? "成男" : word;
     const sect = word === "大侠" ? word : professionFor(word)?.school;
     const amount = word.match(/^(\d{1,9}(?:\.\d{1,2})?)(万|w)?(?:元|块)?$/i);

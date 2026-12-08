@@ -11,6 +11,8 @@ const craftTypes = new Map([
   ["cooking", "烹饪"], ["medicine", "制药"], ["founding", "铸造"], ["tailoring", "缝纫"], ["furniture", "梓匠"],
 ]);
 const craftAliases = new Map([...Array.from(craftTypes, ([type, name]) => [name, type]), ["医术", "medicine"], ["锻造", "founding"]]);
+const consumableTypes = new Map([["cooking", "小吃"], ["medicine", "小药"]]);
+const effectGroups = ["基础属性", "会心", "破防", "加速", "攻击", "治疗", "仇恨", "其他增益"];
 const minute = 60_000;
 const day = 24 * 60 * minute;
 const maxQuoteAge = 2 * day;
@@ -104,7 +106,7 @@ function normalizeRecipe(index, row, season = row.nDlc) {
       expected: ((min + max) / 2) * probability + (previous?.expected ?? 0) });
   }
   return { ...index, energy: Number(row.CostVigor) || 0, stamina: Number(row.CostStamina) || 0,
-    experience: Number(row.Exp) || 0, season: Number(season) || 0,
+    experience: Number(row.Exp) || 0, season: Number(season) || 0, category: Number(row.Belong),
     bindsWithMaterial: Number(row.BindResultWithMaterial) === 1, materials, outputs };
 }
 
@@ -132,6 +134,77 @@ async function currentCraftRecipes(types) {
   const selected = catalogs.filter(({ type }) => types.includes(type));
   const entries = selected.flatMap(({ entries }) => entries.filter((recipe) => recipe.season === season));
   return { season, entries, missing: selected.reduce((sum, item) => sum + item.missing, 0) };
+}
+
+function describeConsumable(use, buffs) {
+  const effect = use.replace(/<BUFF\s+(\d+)\s+(\d+)\s+desc>/giu, (_match, id, level) => {
+    const buff = buffs.get(`${id}:${level}`);
+    if (!buff?.Desc) return "";
+    return buff.Desc.replace(/<BUFF\s+(at\w+)>/gu, (_tag, key) => {
+      const field = Object.keys(buff).find((name) => /^BeginAttrib\d+$/u.test(name) && buff[name] === key);
+      const value = field && buff[field.replace("Attrib", "Value") + "A"];
+      return value == null || value === "" ? "?" : value;
+    });
+  }).replace(/，?持续\s*<BUFF\s+\d+\s+\d+\s+time>[。.]?$/iu, "")
+    .replace(/^服用后根据当前心法自动获得对应辅助效果。/u, "")
+    .replace(/^服用后根据当前心法自动获得对应最优属性提高(\d+)点/u, "当前心法对应的最优属性提高$1点")
+    .replace(/^体质提高(\d+)点，身法、元气、力道、根骨提高\1点/u, "体质、身法、元气、力道、根骨各 +$1")
+    .replace(/[，。\s]+$/gu, "").trim();
+  return !effect || effect.includes("?") ? "属性数值暂未收录" : effect;
+}
+
+function consumableCatalog() {
+  return cachedHistory("craft-consumable-effects", 30 * minute, async () => {
+    const { season, entries } = await currentCraftRecipes([...consumableTypes.keys()]);
+    const products = new Map();
+    // 20、30 对应辅助、增强消耗品，制造暴击的精制品也来自同一配方。
+    for (const recipe of entries.filter(({ category }) => category === 20 || category === 30)) {
+      for (const id of recipe.outputs.keys()) products.set(id, recipe);
+    }
+    const items = await getItems([...products.keys()]);
+    const effects = [...products].flatMap(([id, recipe]) => {
+      const item = items.get(id);
+      if (!item || item.category !== (recipe.type === "cooking" ? "食物" : "药品")) return [];
+      const use = item.description.match(/(?:^|\n)使用[：:]\s*([^\n]+)/u)?.[1] ?? "";
+      return [{ label: item.name, icon: item.icon, quality: item.quality, use, type: recipe.type, category: recipe.category }];
+    });
+    const ids = [...new Set(effects.flatMap(({ use }) =>
+      [...use.matchAll(/<BUFF\s+(\d+)\s+\d+\s+desc>/giu)].map((match) => match[1])))];
+    const buffs = new Map();
+    if (ids.length) {
+      const data = await fetchJson(endpoint("/resource/std/buff." + ids.join(",")));
+      if (!Array.isArray(data)) throw new QueryError("小吃小药属性暂时无法读取，请稍后再试。");
+      for (const buff of data) buffs.set(`${buff.BuffID}:${buff.Level}`, buff);
+    }
+    const rows = effects.map(({ use, category, ...item }) => {
+      const effect = describeConsumable(use, buffs);
+      const group = category === 20 ? "基础属性" : effect.match(/会心|破防|加速|攻击|治疗|仇恨|威胁/u)?.[0];
+      return { ...item, effect, group: group === "威胁" ? "仇恨" : (group ?? "其他增益") };
+    });
+    rows.sort((a, b) => (Number(b.effect.match(/\d+/u)?.[0]) || 0) - (Number(a.effect.match(/\d+/u)?.[0]) || 0));
+    return { season, rows };
+  });
+}
+
+export async function consumables(args) {
+  const filters = new Map([["小吃", "cooking"], ["烹饪", "cooking"], ["小药", "medicine"], ["制药", "medicine"]]);
+  const selected = filters.get(args[0]);
+  if (args.length && (args.length > 1 || !selected)) return "发「小药」看当季小吃和小药，或发「小药 小吃」「小药 制药」分别查看。";
+  const { season, rows } = await consumableCatalog();
+  const filtered = rows.filter(({ type }) => !selected || type === selected);
+  if (!filtered.length) return "当季小吃小药属性暂未收录，请稍后再查。";
+  const columns = [...consumableTypes].filter(([type]) => !selected || type === selected);
+  const groups = effectGroups.map((title) => ({
+    title, columns: columns.map(([type]) => filtered.filter((row) => row.group === title && row.type === type)),
+  })).filter((group) => group.columns.some((items) => items.length));
+  const type = "小药";
+  const title = selected ? `当季${consumableTypes.get(selected)}` : "当季小吃与小药";
+  const tags = [`当季配方版本 ${season}`, `共 ${filtered.length} 种`];
+  const source = "剑网3魔盒 · 国服物品与增益数据";
+  const text = [`【${title}】${tags.join(" · ")}`, ...groups.flatMap((group) => [
+    group.title, ...group.columns.flat().map((row) => `${row.label} · ${row.effect}`),
+  ]), source].join("\n");
+  return { text, card: { type, title, tags, columns: columns.map(([, label]) => label), groups, source } };
 }
 
 async function readNPCPrices(ids) {

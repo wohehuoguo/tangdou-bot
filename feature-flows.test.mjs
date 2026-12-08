@@ -323,6 +323,50 @@ test("account search accepts optional unordered filters and shows official exper
   assert.match((await command("万宝楼 五虹", privateChat)).text, /你可能想查 五红/);
 });
 
+test("looks up the exact public consignment ID without rounding or using account search filters", async (t) => {
+  const { command } = await setup(t);
+  const id = "2026120700123456789";
+  const nearbyId = "2026120700123456788";
+  const listing = { consignment_id: id, state: 5, single_unit_price: 123400, server_name: "梦江南",
+    attrs: { role_sect: "五毒", role_shape: "成男", role_camp: "浩气盟", role_experience_point: 27350, role_equipment_point: 16757,
+      role_level: 50, role_hair_count: 20 } };
+  let upstreamFailure = false;
+  let state = 5;
+  let hasLooks = true;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const { pathname, searchParams } = new URL(input);
+    if (pathname === "/api/platform/setting/gateways") return marketGatewaysResponse();
+    if (pathname === "/api/roles/appearance-summaries") {
+      assert.deepEqual(JSON.parse(init.body).ids, [id]);
+      return Response.json(hasLooks ? { [id]: { appearances: [{ name: "测试外观" }] } } : {});
+    }
+    assert.equal(pathname, "/api/buyer/goods/list");
+    assert.equal(searchParams.get("goods_type"), "2");
+    const requested = searchParams.get("consignment_id");
+    assert.ok([id, nearbyId, "2026120700123456777"].includes(requested));
+    if (upstreamFailure) return Response.json({ code: 0 });
+    const rows = requested === id ? [{ ...listing, consignment_id: nearbyId }, { ...listing, state }] : [];
+    return Response.json({ code: 1, data: { list: rows } });
+  });
+  const reply = await command(`万宝楼 ${id}`);
+  assert.equal(reply.card.type, "万宝楼寄售详情");
+  assert.equal(reply.card.rows[0].label, "五毒 · 成男 · 梦江南");
+  assert.equal(reply.card.rows[0].value, "¥1,234");
+  assert.equal(reply.card.rows[0].detail, `商品 ${id}`);
+  assert.match(reply.text, /资历 27,350 · 装分 16,757 · 等级 50/);
+  assert.match(reply.text, /外观 测试外观/);
+  assert.equal((await renderCard(reply.card)).readUInt32BE(0), 0x89504e47);
+  assert.match((await command("万宝楼 2026120700123456777")).text, /未找到寄售编号/);
+  assert.match((await command(`万宝楼 ${id} 五毒`)).text, /只填写该商品的完整数字编号/);
+  state = 3;
+  hasLooks = false;
+  const preview = await command(`万宝楼 ${id}`);
+  assert.equal(preview.card.title, "公示中");
+  assert.match(preview.text, /外观收集 发型 20/);
+  upstreamFailure = true;
+  assert.match((await command(`万宝楼 ${id}`)).text, /万宝楼官方查询暂不可用/);
+});
+
 test("one roster serves the whole group and replacing it needs confirmation", async (t) => {
   const { group, command } = await setup(t);
   const id = (await command("开团 2 开荒")).text.match(/团号 ([a-f0-9]{8})/)[1];

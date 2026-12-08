@@ -7,15 +7,15 @@ test("craft commands price NPC materials and expected outputs, rank by energy, a
   const sampled = Math.floor(Date.now() / 1000) - 60;
   const base = { CreateItemType1: 5, CreateItemMin1: 1, CreateItemMax1: 1, CreateItemProbability1: 1_048_576,
     RequireItemType1: 5, RequireItemIndex1: 201, RequireItemCount1: 2, CostVigor: 20, Exp: 40, nLevel: 5, nDlc: 9 };
-  const cookie = { ...base, ID: 11, Name: "测试馅料", CreateItemIndex1: 101, CreateItemMin1: 2, CreateItemMax1: 3 };
-  const potion = { ...base, ID: 12, Name: "测试药剂", CreateItemIndex1: 102, CostVigor: 10,
+  const cookie = { ...base, ID: 11, Name: "测试馅料", CreateItemIndex1: 101, CreateItemMin1: 2, CreateItemMax1: 3, Belong: 20 };
+  const potion = { ...base, ID: 12, Name: "测试药剂", CreateItemIndex1: 102, CostVigor: 10, Belong: 30,
     CreateItemProbability1: 524_288, CreateItemType2: 5, CreateItemIndex2: 103, CreateItemMin2: 2,
     CreateItemMax2: 2, CreateItemProbability2: 524_288 };
   const incomplete = { ...base, ID: 13, Name: "缺货药剂", CreateItemIndex1: 104, RequireItemIndex1: 202 };
   const earlier = { ...base, ID: 14, Name: "风语·旧赛季头饰", CreateItemIndex1: 105, nDlc: 8 };
   const head = { ...base, ID: 15, Name: "今季头饰", CreateItemIndex1: 106, nDlc: 9, CostVigor: 80 };
   const arm = { ...base, ID: 16, Name: "今季缝纫护腕", CreateItemIndex1: 107, nDlc: 9, CostVigor: 80 };
-  const common = { ...base, ID: 17, Name: "无赛季烹饪", CreateItemIndex1: 108, nDlc: undefined };
+  const common = { ...base, ID: 17, Name: "无赛季烹饪", CreateItemIndex1: 108, nDlc: undefined, Belong: 20 };
   const oldFurniture = { ...base, ID: 18, Name: "旧赛季家具", CreateItemIndex1: 109, nDlc: 8 };
   const raidHat = { ...base, ID: 19, Name: "玄元测试帽", CreateItemType1: 7, CreateItemIndex1: 110, BindResultWithMaterial: 1 };
   const raidShoes = { ...base, ID: 20, Name: "玄元测试鞋", CreateItemType1: 7, CreateItemIndex1: 111, BindResultWithMaterial: 1 };
@@ -29,7 +29,14 @@ test("craft commands price NPC materials and expected outputs, rank by energy, a
     ...Object.values(catalog).flat().map((recipe) => ({ id: `${recipe.CreateItemType1}_${recipe.CreateItemIndex1}`, Name: recipe.Name })),
     { id: "5_103", Name: "替代产出" }, { id: "5_201", Name: "可商店购买的原料" }, { id: "5_202", Name: "缺报价原料" },
   ];
+  const consumableItems = new Map([
+    ["5_101", { TypeLabel: "食物", Desc: '<Text>text="使用：体质提高63点，持续<BUFF 5000 1 time>。"</Text>' }],
+    ["5_102", { TypeLabel: "药品", Desc: '<Text>text="使用：<BUFF 6000 1 desc>，持续<BUFF 6000 1 time>。"</Text>' }],
+    ["5_103", { TypeLabel: "药品", Desc: '<Text>text="使用：<BUFF 6000 2 desc>，持续<BUFF 6000 2 time>。"</Text>' }],
+    ["5_108", { TypeLabel: "食物", Desc: '<Text>text="使用：体质提高5点。"</Text>' }],
+  ]);
   for (const item of itemInfo) {
+    Object.assign(item, consumableItems.get(item.id));
     if (item.id === "5_106") Object.assign(item, { TypeLabel: "帽子", Desc: '<Text>text="使用：<ENCHANT 991>"</text>' });
     if (item.id === "5_107") Object.assign(item, { TypeLabel: "护腕", Desc: '<Text>text="使用：<ENCHANT 992>"</text>' });
     if (item.id === "5_105") Object.assign(item, { TypeLabel: "帽子", Desc: '<Text>text="使用：<ENCHANT 990>"</text>' });
@@ -49,6 +56,7 @@ test("craft commands price NPC materials and expected outputs, rank by energy, a
   let recipeReads = 0;
   let mirrorReads = 0;
   let refReads = 0;
+  let priceReads = 0;
   const revision = "a".repeat(40);
   t.mock.method(globalThis, "fetch", async (input, init) => {
     const { hostname, pathname, searchParams } = new URL(input);
@@ -89,12 +97,18 @@ test("craft commands price NPC materials and expected outputs, rank by energy, a
       { ItemIndex: 201, Price: 1, CoinAmount1: 3, IsValid: true, CountLimit: -1 },
       { ItemIndex: 201, Price: 50_000, IsValid: true, CountLimit: -1 },
     ]);
+    if (pathname === "/resource/std/buff.6000") return Response.json([
+      { BuffID: 6000, Level: 1, Desc: "全会心提高<BUFF atAllTypeCriticalStrike>点",
+        BeginAttrib1: "atAllTypeCriticalStrike", BeginValue1A: "162" },
+      { BuffID: 6000, Level: 2, Desc: "仇恨值提高30%" },
+    ]);
     if (pathname.startsWith("/resource/std/enchant.")) {
       assert.doesNotMatch(pathname, /990/);
       return Response.json([{ ID: 991, AttriName: "根骨提高72", Attribute1ID: "atSpiritBase" },
         { ID: 992, AttriName: "根骨提高36", Attribute1ID: "atSpiritBase" }]);
     }
     assert.equal(pathname, "/api/auction/");
+    priceReads++;
     const { server, item_ids } = JSON.parse(init.body);
     assert.equal(server, "梦江南");
     return Response.json((item_ids ?? []).filter((id) => id in prices).map((id) => ({
@@ -139,7 +153,17 @@ test("craft commands price NPC materials and expected outputs, rank by energy, a
   assert.deepEqual((await run("交易行附魔 双梦 帽子 根骨")).card.sections[0].rows.map((row) => row.label), [head.Name]);
   const corrected = parseMessageCommand({ kind: "group", content: "交易行付魔 双梦 帽子" }, "test");
   assert.match((await replyFor(corrected)).text, /请发「交易行附魔 双梦 帽子」/);
-  for (const reply of [cost, rank, enchant]) {
+  const beforeGuide = priceReads;
+  const guide = await replyFor(parseMessageCommand({ kind: "group", content: "小药" }, "test"));
+  assert.equal(guide.card.title, "当季小吃与小药");
+  assert.deepEqual(guide.card.columns, ["小吃", "小药"]);
+  assert.match(guide.text, /测试馅料 · 体质提高63点/);
+  assert.match(guide.text, /测试药剂 · 全会心提高162点/);
+  assert.match(guide.text, /替代产出 · 仇恨值提高30%/);
+  assert.doesNotMatch(guide.text, /成本|报价|无赛季烹饪|<BUFF/);
+  assert.deepEqual((await run("小药 制药")).card.columns, ["小药"]);
+  assert.equal(priceReads, beforeGuide);
+  for (const reply of [cost, rank, enchant, guide]) {
     assert.equal((await renderCard(reply.card)).readUInt32BE(0), 0x89504e47);
   }
 });
