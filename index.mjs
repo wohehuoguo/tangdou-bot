@@ -6,7 +6,7 @@ import { checkSubscriptions } from "./activities.mjs";
 import { checkPriceSubscriptions, priceCheckInterval } from "./price-alerts.mjs";
 import { checkTeamReminders } from "./teams.mjs";
 import { refreshAppearances } from "./features.mjs";
-import { chatState, openState } from "./state.mjs";
+import { chatKey, chatState, openState } from "./state.mjs";
 import { checkHorseSubscriptions, horseCheckInterval } from "./horses.mjs";
 
 const abort = new AbortController();
@@ -36,6 +36,7 @@ async function run() {
     intents: 1 << 25,
   });
   const selections = new Map();
+  const minefieldReplies = new Map();
   const store = openState();
   let timer;
   let checking = false;
@@ -115,9 +116,17 @@ async function run() {
     const command = resolveSelection(parseMessageCommand(message, appId, chatState(context)), selections.get(choiceKey));
     if (!command) return;
     const chat = message.kind === "c2c" ? "私聊" : "群聊";
+    const reply = replyFor(command, context);
+    const ordered = command.command === "扫雷";
+    const minefieldKey = chatKey(context);
+    const previous = ordered ? minefieldReplies.get(minefieldKey) : undefined;
+    let release;
+    const sent = ordered ? new Promise((resolve) => { release = resolve; }) : undefined;
+    if (sent) minefieldReplies.set(minefieldKey, sent);
 
     try {
-      const { text, card, imageUrl, selections: choices, pageContext } = await replyFor(command, context);
+      if (previous) await previous;
+      const { text, card, imageUrl, selections: choices, pageContext } = await reply;
       function saveSelections() {
         if (!choices?.length) return;
         selections.delete(choiceKey);
@@ -145,6 +154,11 @@ async function run() {
       console.log(`QQ ${chat}文字回复成功 · ${command.command}`);
     } catch (error) {
       console.warn(`QQ ${chat}回复失败 · ${command.command}`, error?.bizCode ?? error?.httpStatus ?? error?.name ?? "未知");
+    } finally {
+      if (release) {
+        release();
+        if (minefieldReplies.get(minefieldKey) === sent) minefieldReplies.delete(minefieldKey);
+      }
     }
   });
   await bot.start(abort.signal);

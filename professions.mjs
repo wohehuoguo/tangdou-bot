@@ -51,7 +51,7 @@ const CDN = "https://img.jx3box.com/image/";
 const key = (name) => name.normalize("NFKC").toLowerCase();
 for (const [school, asset, aliases, styles] of schools) {
   const jobs = styles.map(([kungfu, id, role, label = kungfu, ...aliases]) => {
-    const job = { school, kungfu, role, label, icon: `${CDN}xf/${id}.png` };
+    const job = { id, school, kungfu, role, label, icon: `${CDN}xf/${id}.png` };
     for (const name of [kungfu, label, ...aliases]) lookup.set(key(name), job);
     return job;
   });

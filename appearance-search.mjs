@@ -60,7 +60,7 @@ export function appearanceTerms(name, aliases = []) {
   return Array.from(new Set([...full, ...derived].filter(Boolean)));
 }
 
-function editDistance(a, b) {
+export function editDistance(a, b) {
   let older;
   let previous = Array.from({ length: b.length + 1 }, (_, i) => i);
   for (let i = 1; i <= a.length; i++) {

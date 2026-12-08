@@ -432,7 +432,7 @@ function auctionHeader(ctx, card) {
   const colors = marketTheme;
   const [server, page] = card.subtitle.split(" · ");
   box(ctx, margin, 14, panelWidth, 100, 14, colors.paper);
-  text(ctx, "交易行", inset, 28, { size: 16, width: 120, weight: 700, color: colors.accent });
+  text(ctx, card.heading ?? "交易行", inset, 28, { size: 16, width: 120, weight: 700, color: colors.accent });
   text(ctx, card.title, inset, 52, { size: 35, width: 552, weight: 700, color: colors.ink });
   ctx.fillStyle = colors.rule;
   ctx.fillRect(right - 171, 36, 1, 57);
@@ -563,7 +563,11 @@ function tradeEquipment(ctx, equipment, effects, y, height) {
   const colors = marketTheme;
   box(ctx, margin, y, panelWidth, height, 14, colors.paper);
   sectionTitle(ctx, "装备属性", inset, y + 12, right - inset, equipment.level ? `${equipment.level} 品` : undefined);
-  let top = y + 47;
+  tradeEquipmentRows(ctx, equipment, effects, y + 47);
+}
+
+function tradeEquipmentRows(ctx, equipment, effects, top) {
+  const colors = marketTheme;
   const cellWidth = (right - inset - 20) / 3;
   equipment.stats.forEach(({ label, value }, index) => {
     const x = inset + (index % 3) * (cellWidth + 10);
@@ -581,6 +585,28 @@ function tradeEquipment(ctx, equipment, effects, y, height) {
   }
 }
 
+function tradeDropPanel(ctx, drops, icons, y, height) {
+  const colors = marketTheme;
+  box(ctx, margin, y, panelWidth, height, 14, colors.paper);
+  sectionTitle(ctx, "额外掉落", inset, y + 12, right - inset);
+  let top = y + 44;
+  drops.forEach(({ entry, source, effects, summary, rowHeight }, index) => {
+    if (index) line(ctx, inset, top, right, colors.rule);
+    const x = icons[index] ? inset + 49 : inset;
+    if (icons[index]) itemFrame(ctx, icons[index], inset, top + 9, 38, entry.quality);
+    const meta = [entry.equipment?.level && `${entry.equipment.level} 品`, entry.category, entry.options?.length && "兑换牌"]
+      .filter(Boolean).join(" · ");
+    text(ctx, entry.name, x, top + 8, { size: 21, width: right - x - 186, weight: 700, color: qualityColors[entry.quality] ?? colors.ink });
+    if (meta) text(ctx, meta, right, top + 10, { size: 16, width: 178, align: "right", color: colors.accent, weight: 600 });
+    const context = [entry.matched && "符合筛选", source, entry.recommendation].filter(Boolean).join(" · ");
+    if (context) text(ctx, context, x, top + 32, { size: 15, width: right - x, color: colors.muted });
+    if (entry.equipment) tradeEquipmentRows(ctx, entry.equipment, effects, top + 55);
+    summary.forEach((row, i) => text(ctx, row, inset, top + 53 + i * 22,
+      { size: 16, width: right - inset, color: colors.muted }));
+    top += rowHeight;
+  });
+}
+
 function marketRows(ctx, title, rows, y) {
   const colors = marketTheme;
   box(ctx, margin, y, panelWidth, 50 + Math.ceil(rows.length / 4) * 57, 14, colors.paper);
@@ -596,20 +622,91 @@ function marketRows(ctx, title, rows, y) {
   });
 }
 
-function auctionList(ctx, card, y, rowIcons) {
+const auctionRowHeight = 70;
+const listDropGap = 8;
+const listDropX = inset + 30;
+const listDropWidth = (right - listDropX - listDropGap) / 2;
+
+function listStatLines(ctx, stats, available) {
+  ctx.font = `400 15px ${font}`;
+  const lines = [];
+  let current = "";
+  for (const stat of stats) {
+    const next = current ? `${current} · ${stat}` : stat;
+    if (current && ctx.measureText(next).width > available) {
+      lines.push(current);
+      current = stat;
+    } else {
+      current = next;
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
+function listDropRows(ctx, drops = []) {
+  const rows = [];
+  const entries = drops.flatMap((entry) => entry.options?.length ? entry.options : [entry]);
+  entries.forEach((entry, index) => {
+    const stats = (entry.equipment?.stats ?? []).map(({ label, value }) => [label, value].filter(Boolean).join(" "));
+    const effects = (entry.equipment?.effects ?? []).map((effect) => `特效 · ${effect}`);
+    const lines = [
+      { value: [entry.matched && "符合筛选", entry.recommendation].filter(Boolean).join(" · "), color: marketTheme.accent },
+      ...listStatLines(ctx, stats, listDropWidth - 24).map((value) => ({ value, color: marketTheme.ink })),
+      ...effects.map((value) => ({ value, color: marketTheme.gold })),
+    ].flatMap(({ value, color }) => typeof value === "string" && value
+      ? wrapLines(ctx, value, listDropWidth - 24, Infinity, 15).map((text) => ({ text, color })) : []);
+    const row = Math.floor(index / 2);
+    (rows[row] ??= []).push({ entry, lines, height: 46 + lines.length * 21 });
+  });
+  return rows;
+}
+
+function listDropHeight(row) {
+  return Math.max(...row.map(({ height }) => height));
+}
+
+function drawListDrops(ctx, rows, icons, y) {
+  const colors = marketTheme;
+  for (const row of rows) {
+    const height = listDropHeight(row);
+    row.forEach(({ entry, lines }, index) => {
+      const x = listDropX + index * (listDropWidth + listDropGap);
+      box(ctx, x, y, listDropWidth, height, 8, entry.matched ? "#e6f3ee" : "#edf2f8");
+      const icon = icons.get(entry.id);
+      const nameX = icon ? x + 47 : x + 12;
+      if (icon) itemFrame(ctx, icon, x + 10, y + 8, 29, entry.quality);
+      const subtitle = [entry.equipment?.level && `${entry.equipment.level} 品`, entry.category].filter(Boolean).join(" · ");
+      const metaWidth = subtitle ? 126 : 0;
+      text(ctx, entry.name, nameX, y + 9, {
+        size: 19, width: x + listDropWidth - nameX - metaWidth - 12, weight: 700, color: qualityColors[entry.quality] ?? colors.ink,
+      });
+      if (subtitle) text(ctx, subtitle, x + listDropWidth - 12, y + 11, {
+        size: 14, width: metaWidth, weight: 600, color: colors.accent, align: "right",
+      });
+      lines.forEach((line, i) => text(ctx, line.text, x + 12, y + 40 + i * 21,
+        { size: 15, width: listDropWidth - 24, color: line.color }));
+    });
+    y += height + listDropGap;
+  }
+}
+
+function auctionList(ctx, card, y, rowIcons, equipmentRows, equipmentIcons, height) {
   const colors = marketTheme;
   const itemX = inset + 79;
   const trendX = 494;
-  box(ctx, margin, y, panelWidth, auctionListHeight(card.rows), 14, colors.paper);
+  box(ctx, margin, y, panelWidth, height, 14, colors.paper);
   box(ctx, margin + 1, y + 1, panelWidth - 2, 42, [13, 13, 0, 0], colors.quiet);
   text(ctx, "序号", inset, y + 11, { size: 16, width: 42, color: colors.muted });
   text(ctx, card.columns[0], itemX, y + 10, { size: 19, width: 345, weight: 700, color: colors.ink });
   text(ctx, "近 7 天走势", trendX, y + 10, { size: 19, width: 156, weight: 700, color: colors.ink });
   text(ctx, card.columns[1], right, y + 10, { size: 19, width: 161, weight: 700, color: colors.ink, align: "right" });
 
+  let top = y + 43;
   card.rows.forEach((row, index) => {
-    const top = y + 43 + index * auctionRowHeight;
-    if (index % 2) box(ctx, margin + 1, top, panelWidth - 2, auctionRowHeight, 0, "#f8fafd");
+    const drops = equipmentRows[index];
+    const rowHeight = auctionRowHeight + drops.reduce((sum, pair) => sum + listDropHeight(pair) + listDropGap, 0);
+    if (index % 2) box(ctx, margin + 1, top, panelWidth - 2, rowHeight, 0, "#f8fafd");
     if (index) line(ctx, inset, top, right, colors.rule);
     text(ctx, row.number, inset + 6, top + 24, { size: 17, width: 24, color: colors.muted });
     itemFrame(ctx, rowIcons[index], inset + 30, top + 15, 40, row.quality);
@@ -637,6 +734,8 @@ function auctionList(ctx, card, y, rowIcons) {
     tradePrice(ctx, row.value, right, top + 5, { size: 23, width: 147, color: colors.blue, align: "right" });
     text(ctx, row.sampleLabel, right, top + 31, { size: 13, width: 145, color: colors.muted, align: "right" });
     text(ctx, row.quoteTime, right, top + 48, { size: 13, width: 145, color: colors.muted, align: "right" });
+    drawListDrops(ctx, drops, equipmentIcons, top + auctionRowHeight);
+    top += rowHeight;
   });
 }
 
@@ -649,34 +748,50 @@ function appearanceOptions(ctx, options, y, height) {
     text(ctx, label, inset + 5, y + 66 + index * 25, { size: 17, width: right - inset - 10, color: colors.ink }));
 }
 
-const auctionRowHeight = 70;
-const auctionListHeight = (rows) => 50 + rows.length * auctionRowHeight;
-
 async function renderMarketCard(card) {
   const colors = marketTheme;
-  const { chart = [], hero, stats = [], comparison = [], attributes = [], listings = [], rows = [], equipment } = card;
+  const { chart = [], hero, stats = [], comparison = [], attributes = [], listings = [], rows = [], equipment, drops = [] } = card;
   const isAuctionList = card.type === "交易行";
   const isTrade = isAuctionList || card.type === "交易行详情";
-  const [icon, artwork, rowIcons] = await Promise.all([
+  const dropEntries = drops.flatMap((entry) => [
+    { entry },
+    ...(entry.options ?? []).map((option) => ({ entry: option, source: `可用 ${entry.name} 兑换` })),
+  ]);
+  const measure = createCanvas(1, 1).getContext("2d");
+  const equipmentRows = isAuctionList ? rows.map((row) => listDropRows(measure, row.drops)) : [];
+  const listEntries = new Map(equipmentRows.flat(2).map(({ entry }) => [entry.id, entry.icon]));
+  const [icon, artwork, rowIcons, dropIcons, equipmentIcons] = await Promise.all([
     itemImage(card.icon),
     appearanceArtwork(card.artwork),
     isAuctionList ? Promise.all(rows.map((row) => itemImage(row.icon))) : [],
+    Promise.all(dropEntries.map(({ entry }) => itemImage(entry.icon))),
+    Promise.all([...listEntries].map(async ([id, icon]) => [id, await itemImage(icon)])).then((entries) => new Map(entries)),
   ]);
-  const measure = createCanvas(1, 1).getContext("2d");
   const profile = wrapLines(measure, card.description ?? "", comparison.length ? 270 : 745, 7);
   const effects = (equipment?.effects ?? []).flatMap((effect) => wrapLines(measure, effect, right - inset - 24, 5));
   const gear = equipment?.stats.length || effects.length
     ? 52 + Math.ceil(equipment.stats.length / 3) * 40 + (effects.length ? 39 + effects.length * 23 : 0) : 0;
+  const dropRows = dropEntries.map(({ entry, source }) => {
+    const effects = (entry.equipment?.effects ?? []).flatMap((effect) => wrapLines(measure, effect, right - inset - 24, 5));
+    const summary = !entry.equipment && !entry.options?.length && entry.description
+      ? wrapLines(measure, entry.description.split("\n").find(Boolean) ?? "", right - inset, 2, 16) : [];
+    const rowHeight = 61 + Math.ceil((entry.equipment?.stats.length ?? 0) / 3) * 40
+      + (effects.length ? 39 + effects.length * 23 : 0) + summary.length * 22;
+    return { entry, source, effects, summary, rowHeight };
+  });
+  const dropPanel = dropRows.length ? 48 + dropRows.reduce((sum, row) => sum + row.rowHeight, 0) : 0;
   const marketEntries = listings.length ? listings : rows;
   const overview = artwork ? Math.max(278, 123 + stats.length * 45) : (hero || stats.length
     ? 18 + (hero ? 99 : 0) + (stats.length ? 77 : 0) + 10 : 0);
   const atlas = comparison.length || profile.length || attributes.length
     ? 60 + Math.max(Math.ceil(comparison.length / 2) * 45, attributes.length * 42 + profile.length * 23) : 0;
-  const quotes = isAuctionList ? auctionListHeight(rows) : marketEntries.length ? 50 + Math.ceil(marketEntries.length / 4) * 57 : 0;
+  const quotes = isAuctionList
+    ? 50 + rows.length * auctionRowHeight + equipmentRows.flat().reduce((sum, row) => sum + listDropHeight(row) + listDropGap, 0)
+    : marketEntries.length ? 50 + Math.ceil(marketEntries.length / 4) * 57 : 0;
   const plot = chart.length > 1 ? historyHeight : 0;
   const suggestions = card.appearanceOptions ? 74 + card.appearanceOptions.labels.length * 25 : 0;
   const footer = card.note ? 61 : 39;
-  const blocks = [suggestions, overview, gear, atlas, quotes, plot].filter(Boolean);
+  const blocks = [suggestions, overview, gear, dropPanel, atlas, quotes, plot].filter(Boolean);
   const canvas = createCanvas(width, marketHeaderHeight + blocks.reduce((sum, n) => sum + n + marketGap, 0) + footer);
   const ctx = canvas.getContext("2d");
   ctx.textBaseline = "top";
@@ -697,12 +812,16 @@ async function renderMarketCard(card) {
     tradeEquipment(ctx, equipment, effects, y, gear);
     y += gear + marketGap;
   }
+  if (dropPanel) {
+    tradeDropPanel(ctx, dropRows, dropIcons, y, dropPanel);
+    y += dropPanel + marketGap;
+  }
   if (atlas) {
     tradeAtlas(ctx, card, profile, y, atlas);
     y += atlas + marketGap;
   }
   if (quotes) {
-    if (isAuctionList) auctionList(ctx, card, y, rowIcons);
+    if (isAuctionList) auctionList(ctx, card, y, rowIcons, equipmentRows, equipmentIcons, quotes);
     else marketRows(ctx, listings.length ? "万宝楼在售样本" : (card.columns?.join(" / ") ?? "价格记录"), marketEntries, y);
     y += quotes + marketGap;
   }
@@ -946,9 +1065,207 @@ function renderAnnouncement({ title, subtitle, stats, announcementBody: body, no
   return canvas.encode("png");
 }
 
+function minefieldGlyph(ctx, kind, x, y) {
+  if (kind === "flag") {
+    ctx.fillStyle = "#7f4c23";
+    ctx.fillRect(x - 9, y - 13, 3, 27);
+    box(ctx, x - 13, y + 12, 19, 3, 1, "#7f4c23");
+    ctx.beginPath();
+    ctx.moveTo(x - 6, y - 13);
+    ctx.lineTo(x + 13, y - 7);
+    ctx.lineTo(x - 6, y + 1);
+    ctx.closePath();
+    ctx.fillStyle = "#b46828";
+    ctx.fill();
+  } else if (kind === "wrong") {
+    text(ctx, "×", x, y - 16, { size: 28, width: 46, align: "center", color: "#9d403c", weight: 700 });
+  } else {
+    const color = kind === "hit" ? "#ffffff" : "#56362f";
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(x, y, 9, 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    for (let direction = 0; direction < 8; direction++) {
+      const angle = direction * Math.PI / 4;
+      ctx.moveTo(x + 8 * Math.cos(angle), y + 8 * Math.sin(angle));
+      ctx.lineTo(x + 13 * Math.cos(angle), y + 13 * Math.sin(angle));
+    }
+    ctx.stroke();
+  }
+}
+
+function renderMinefield({ difficulty, columns, grid, result, progress, flagged, caption, instructions, lost, victory }) {
+  const imageWidth = 650;
+  const gap = columns.length > 10 ? 5 : 6;
+  const cellSize = Math.floor((478 - (columns.length - 1) * gap) / columns.length);
+  const fieldWidth = columns.length * (cellSize + gap) - gap;
+  const fieldLeft = Math.round((imageWidth - fieldWidth) / 2) + 10;
+  const fieldTop = 186;
+  const actionsTop = fieldTop + fieldWidth + 35;
+  const canvas = createCanvas(imageWidth, actionsTop + 99);
+  const ctx = canvas.getContext("2d");
+  const ink = "#153a31";
+  const muted = "#526d62";
+  ctx.textBaseline = "top";
+  ctx.fillStyle = "#e8f0ea";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  box(ctx, 18, 16, imageWidth - 36, 110, 17, "#17453a");
+  text(ctx, "扫雷", 40, 30, { size: 37, width: 250, color: "#f4fcf7", weight: 700 });
+  box(ctx, 133, 42, 65, 26, 7, "#326454");
+  text(ctx, difficulty, 165, 45, { size: 16, width: 58, color: "#ecf8f0", weight: 600, align: "center" });
+  text(ctx, caption, 42, 87, { size: 19, width: imageWidth - 84, color: "#d4eee1" });
+  const statusFill = lost ? "#f9e2df" : victory ? "#f8edca" : "#d3ece1";
+  const statusColor = lost ? "#8e3e39" : victory ? "#744a18" : "#195544";
+  box(ctx, imageWidth - 176, 34, 134, 38, 12, statusFill);
+  text(ctx, result, imageWidth - 109, 42, { size: 21, width: 124, align: "center", color: statusColor, weight: 700 });
+  text(ctx, progress, imageWidth - 190, 35, { size: 18, width: 238, align: "right", color: "#e5f6ed", weight: 600 });
+  text(ctx, flagged, imageWidth - 190, 60, { size: 16, width: 238, align: "right", color: "#d4eee1" });
+
+  box(ctx, 18, 138, imageWidth - 36, actionsTop - 149, 17, "#fbfdf9");
+  [...columns].forEach((label, col) => {
+    const x = fieldLeft + col * (cellSize + gap) + cellSize / 2;
+    text(ctx, label, x, fieldTop - 31, { size: 19, width: cellSize, align: "center", color: muted, weight: 700 });
+  });
+  const numberColors = ["", "#235e9e", "#216e57", "#a05428", "#75519d", "#a53d52", "#087784", "#6e471c", "#394955"];
+  const fills = { open: "#f0f3ee", flag: "#f5e7ca", wrong: "#f9e2df", mine: "#e9d9d4", hit: "#ad4842" };
+  const numberSize = Math.round(cellSize * 0.48);
+  grid.forEach((row, r) => {
+    const y = fieldTop + r * (cellSize + gap);
+    text(ctx, r + 1, fieldLeft - 23, y + (cellSize - 19) / 2, { size: 19, width: 33, align: "center", color: muted, weight: 700 });
+    row.forEach(({ kind, count }, c) => {
+      const x = fieldLeft + c * (cellSize + gap);
+      const centerX = x + cellSize / 2;
+      const covered = kind === "covered";
+      const fill = covered ? ((r + c) % 2 ? "#3b8470" : "#327762") : fills[kind];
+      box(ctx, x, y, cellSize, cellSize, 9, fill);
+      if (covered) line(ctx, x + 10, y + cellSize - 10, x + cellSize - 10, "#79ad97");
+      else if (kind !== "open") minefieldGlyph(ctx, kind, centerX, y + cellSize / 2);
+      else if (count) text(ctx, count, centerX, y + (cellSize - numberSize) / 2,
+        { size: numberSize, width: cellSize - 8, align: "center", color: numberColors[count], weight: 700 });
+    });
+  });
+
+  box(ctx, 18, actionsTop, imageWidth - 36, 80, 14, "#fbfdf9");
+  text(ctx, instructions[0], 40, actionsTop + 13, { size: 18, width: 210, color: ink, weight: 600 });
+  text(ctx, instructions[1], 231, actionsTop + 13, { size: 18, width: 365, color: ink, weight: 600 });
+  text(ctx, instructions[2], 40, actionsTop + 45, { size: 17, width: 385, color: muted });
+  text(ctx, instructions[3], 411, actionsTop + 45, { size: 17, width: 207, color: muted });
+  return canvas.encode("png");
+}
+
+function renderAccountMarket(card) {
+  const colors = marketTheme;
+  const measure = createCanvas(1, 1).getContext("2d");
+  const widthInside = right - inset;
+  const filterLines = wrapLines(measure, card.filters.join(" · ") || "国服角色", widthInside, 3, 18);
+  const headerHeight = 83 + filterLines.length * 24;
+  const sections = card.rows.map((row) => {
+    const info = wrapLines(measure, row.info, widthInside, 2, 18);
+    const lookLines = [
+      row.found.length && { label: "符合筛选", names: row.found },
+      row.highlights.length && { label: "其他外观", names: row.highlights },
+      !row.highlights.length && row.collection && { label: "外观收集", names: [row.collection] },
+    ].filter(Boolean).flatMap(({ label, names }) => wrapLines(measure, `${label}  ${names.join("、")}`, widthInside, 3, 17)
+      .map((text) => ({ text, matched: label === "符合筛选" })));
+    return { row, info, lookLines, height: 84 + (info.length + lookLines.length) * 25 };
+  });
+  const height = headerHeight + sections.reduce((sum, section) => sum + section.height + marketGap, 0) + 40;
+  const canvas = createCanvas(width, height);
+  const ctx = canvas.getContext("2d");
+  ctx.textBaseline = "top";
+  ctx.fillStyle = colors.background;
+  ctx.fillRect(0, 0, width, height);
+  box(ctx, margin, 14, panelWidth, headerHeight - 26, 14, colors.paper);
+  box(ctx, margin + 3, 33, 5, 38, 3, colors.accent);
+  text(ctx, "万宝楼在售", inset, 25, { size: 31, width: widthInside, color: colors.ink, weight: 700 });
+  filterLines.forEach((value, index) => text(ctx, value, inset, 62 + index * 24, { size: 18, width: widthInside, color: colors.muted }));
+  let y = headerHeight;
+  for (const { row, info, lookLines, height } of sections) {
+    box(ctx, margin, y, panelWidth, height, 14, colors.paper);
+    text(ctx, row.label, inset, y + 14, { size: 25, width: widthInside - 190, color: colors.ink, weight: 700 });
+    marketPrice(ctx, row.value, right, y + 11, 28, 190, false, colors.gold);
+    let top = y + 52;
+    for (const value of info) {
+      text(ctx, value, inset, top, { size: 18, width: widthInside, color: colors.ink });
+      top += 25;
+    }
+    for (const { text: value, matched } of lookLines) {
+      text(ctx, value, inset, top, { size: 17, width: widthInside, color: matched ? colors.accent : colors.muted });
+      top += 25;
+    }
+    line(ctx, inset, top, right, colors.rule);
+    text(ctx, row.detail, inset, top + 6, { size: 15, width: widthInside, color: colors.muted });
+    y += height + marketGap;
+  }
+  text(ctx, card.source, inset, y + 4, { size: 15, width: widthInside, color: colors.muted });
+  return canvas.encode("png");
+}
+
+async function renderCraftMarket(card) {
+  const colors = marketTheme;
+  const { sections, hero, stats = [], note, source } = card;
+  const rows = sections.flatMap((section) => section.rows);
+  const icons = new Map(await Promise.all([...new Set([card.icon, ...rows.map((row) => row.icon)])]
+    .filter(Boolean).map(async (icon) => [icon, await itemImage(icon)])));
+  const measure = createCanvas(1, 1).getContext("2d");
+  const priceWidth = 202;
+  const rowTextWidth = right - inset - 66;
+  const layout = sections.map(({ title, rows }) => {
+    const display = rows.map((row) => ({ row, details: wrapLines(measure, row.detail, rowTextWidth, 2, 16) }));
+    return { title, display, height: 49 + display.reduce((sum, { details }) => sum + 53 + details.length * 19, 0) };
+  });
+  const overview = hero || stats.length ? 28 + (hero ? 99 : 0) + (stats.length ? 77 : 0) : 0;
+  const height = marketHeaderHeight + (overview ? overview + marketGap : 0)
+    + layout.reduce((sum, section) => sum + section.height + marketGap, 0) + (note ? 24 : 0) + 39;
+  const canvas = createCanvas(width, height);
+  const ctx = canvas.getContext("2d");
+  ctx.textBaseline = "top";
+  ctx.fillStyle = colors.background;
+  ctx.fillRect(0, 0, width, height);
+  marketHeader(ctx, card, icons.get(card.icon));
+  let y = marketHeaderHeight;
+  if (overview) {
+    quoteOverview(ctx, card, y, overview, undefined, true);
+    y += overview + marketGap;
+  }
+  for (const { title, display, height } of layout) {
+    box(ctx, margin, y, panelWidth, height, 14, colors.paper);
+    sectionTitle(ctx, title, inset, y + 12, right - inset);
+    let top = y + 43;
+    for (const { row, details } of display) {
+      line(ctx, inset, top, right, colors.rule);
+      if (row.number) text(ctx, row.number, inset, top + 24, { size: 16, width: 20, color: colors.muted });
+      const iconX = inset + (row.number ? 28 : 0);
+      const icon = icons.get(row.icon);
+      if (icon) itemFrame(ctx, icon, iconX, top + 12, 34, row.quality);
+      const x = iconX + (icon ? 45 : 0);
+      text(ctx, row.label, x, top + 9, { size: 21, width: right - priceWidth - x - 8, color: qualityColors[row.quality] ?? colors.ink, weight: 700 });
+      tradePrice(ctx, row.value, right, top + 9, { size: 21, width: priceWidth, color: colors.blue, align: "right" });
+      details.forEach((value, i) => text(ctx, value, x, top + 37 + i * 19, { size: 16, width: right - x, color: colors.muted }));
+      top += 53 + details.length * 19;
+    }
+    y += height + marketGap;
+  }
+  if (note) {
+    text(ctx, note, inset, y, { size: 16, width: right - inset, color: colors.muted });
+    y += 24;
+  }
+  line(ctx, inset, y, right, colors.rule);
+  text(ctx, source, inset, y + 9, { size: 15, width: right - inset - 100, color: colors.muted });
+  text(ctx, "糖豆包", right, y + 9, { size: 15, width: 90, color: colors.accent, weight: 600, align: "right" });
+  return canvas.encode("png");
+}
+
 export async function renderCard(card) {
   if (card.announcementBody) return renderAnnouncement(card);
   if (card.type === "功能列表") return renderFunctionMenu(card);
+  if (card.type === "扫雷") return renderMinefield(card);
+  if (card.type === "万宝楼在售") return renderAccountMarket(card);
+  if (card.sections && ["成本", "成本排行", "交易行附魔"].includes(card.type)) return renderCraftMarket(card);
   if (card.type === "抓马" && card.brief) return renderHorseBrief(card);
   if (["交易行", "交易行详情", "外观价格", "外观走势"].includes(card.type)) return renderMarketCard(card);
   const { hero, stats = [], rows = [], note, source, description, comparison: servers = [], chart = [], attributes = [], roster = [] } = card;

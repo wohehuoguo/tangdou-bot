@@ -9,6 +9,7 @@ import { checkPriceSubscriptions } from "./price-alerts.mjs";
 import { aliasKey, calendarDay, changeChat, chatKey, chatState, openState } from "./state.mjs";
 import { checkTeamReminders } from "./teams.mjs";
 import { renderCard } from "./cards.mjs";
+import { createMinefield, minefieldRules, revealMinefield } from "./minefield-board.mjs";
 
 function marketGatewaysResponse() {
   return Response.json({
@@ -37,6 +38,141 @@ async function setup(t) {
   const command = (text, context = group) => replyFor(parseCommand(text, chatState(context)), context);
   return { group, privateChat, path, command };
 }
+
+test("minefield opens a playable board, shares it in groups, and handles difficulty and game over", async (t) => {
+  const { group, privateChat, path, command } = await setup(t);
+  const player = { ...group, memberRole: "member" };
+  const otherPlayer = { ...player, userId: "member-2" };
+  const ownBoard = (context) => chatState(context).minefield?.[context.scope === "group" ? "shared" : `member:${context.userId}`];
+  const coordinate = (rules, index) => rules.columns[index % rules.size] + (Math.floor(index / rules.size) + 1);
+  assert.deepEqual(parseMessageCommand({
+    kind: "group", rawEventType: "GROUP_MESSAGE_CREATE", content: "<@app> 扫雷 普通",
+  }, "app", {}), { command: "扫雷", args: ["普通"] });
+
+  for (const [difficulty, rules] of minefieldRules) {
+    const { card } = await command(`扫雷 重开 ${difficulty}`, player);
+    const game = ownBoard(player);
+    const cells = card.grid.flat();
+    assert.equal(card.columns.length, rules.size);
+    assert.equal(new Set(game.mines).size, rules.mines);
+    assert.ok([rules.start, ...rules.neighbors[rules.start]].every((cell) => cells[cell].kind === "open"));
+    const candidates = cells.flatMap(({ kind, count }, index) => {
+      if (kind !== "open") return [];
+      const covered = rules.neighbors[index].filter((cell) => cells[cell].kind === "covered");
+      return covered.length === count ? covered : [];
+    });
+    assert.ok(candidates.length > 0 && candidates.every((cell) => game.mines.includes(cell)));
+    assert.ok(cells.every(({ kind }) => !["mine", "hit"].includes(kind)));
+    const png = await renderCard(card);
+    assert.equal(png.readUInt32BE(0), 0x89504e47);
+  }
+
+  const hard = minefieldRules.get("困难");
+  const mine = ownBoard(player).mines[0];
+  const spot = coordinate(hard, mine);
+  const flag = await command(`扫雷 标记 ${spot}`, player);
+  assert.equal(flag.card.grid.flat()[mine].kind, "flag");
+  const stillCovered = await command(`扫雷 ${spot}`, player);
+  assert.match(stillCovered.card.caption, /先发/);
+  const resumed = { ...player, store: openState(path) };
+  assert.deepEqual(ownBoard(resumed), ownBoard(player));
+  assert.equal((await command("扫雷", otherPlayer)).card.difficulty, "困难");
+  const locked = await command("扫雷 普通", otherPlayer);
+  assert.equal(locked.card.difficulty, "困难");
+  assert.match(locked.card.caption, /重开 普通/);
+  assert.equal((await command("扫雷", privateChat)).card.difficulty, "简单");
+  assert.deepEqual(ownBoard(player).flags, [mine]);
+  await command(`扫雷 标记 ${spot}`, player);
+  const loss = await command(`扫雷 ${spot}`, player);
+  assert.ok(loss.card.lost);
+  assert.equal(loss.card.grid.flat()[mine].kind, "hit");
+  assert.equal(loss.card.grid.flat().filter(({ kind }) => kind === "hit" || kind === "mine").length, hard.mines);
+  assert.ok((await command("扫雷 重开", player)).card.grid.flat().every(({ kind }) => kind !== "hit"));
+  assert.equal(ownBoard(player).difficulty, "困难");
+
+  assert.match((await command("扫雷 L12", privateChat)).text, /A1–H8/);
+  const easy = minefieldRules.get("简单");
+  const game = ownBoard(privateChat);
+  for (const index of easy.neighbors.keys()) {
+    if (!game.mines.includes(index) && !ownBoard(privateChat).opened.includes(index)) {
+      await command(`扫雷 ${coordinate(easy, index)}`, privateChat);
+    }
+  }
+  assert.ok((await command("扫雷", privateChat)).card.victory);
+});
+
+test("minefield shortcuts work after opening a board and apply mixed moves in order", async (t) => {
+  const { group, privateChat, command } = await setup(t);
+  const other = { ...group, userId: "other-member" };
+  const parsed = (text, context = group) => parseMessageCommand({
+    kind: context.scope, rawEventType: "GROUP_MESSAGE_CREATE", content: text, author: { id: context.userId },
+  }, "app", chatState(context));
+  const send = (text, context = group) => replyFor(parsed(text, context), context);
+  const own = () => chatState(group).minefield.shared;
+  assert.equal(parsed("标记 B3"), null);
+  await command("扫雷 困难");
+  assert.equal(parsed("翻开 A1", other).command, "扫雷");
+  assert.equal(parsed("A1 翻格", other).command, "扫雷");
+  assert.equal(parsed("翻开 A1", { ...other, targetId: "another-group" }), null);
+  assert.equal(parsed("翻开 A1", privateChat), null);
+  assert.equal(parsed("翻开书的第一章"), null);
+  assert.match((await send("翻凯 A1", other)).text, /请发「翻开 A1」/);
+  assert.equal(parsed("翻凯 A1", { ...other, targetId: "another-group" }), null);
+  assert.equal(parsed("翻开 A1 看攻略"), null);
+  assert.equal(parsed("B3"), null);
+  assert.equal(parsed("标记 A1, 翻开"), null);
+
+  const rules = minefieldRules.get("困难");
+  const seeded = { difficulty: "困难", mines: [...rules.fallback], opened: [], flags: [], hit: null };
+  revealMinefield(seeded, rules, rules.start);
+  changeChat(group, (chat) => { chat.minefield.shared = seeded; });
+  const coordinate = (index) => rules.columns[index % rules.size] + (Math.floor(index / rules.size) + 1);
+  const [mine, otherMine, lastMine] = own().mines;
+  const [safe, otherSafe] = rules.neighbors.map((_, index) => index)
+    .filter((index) => !own().opened.includes(index) && !own().mines.includes(index));
+  const batch = await send(`标记 ${coordinate(mine)}、${coordinate(otherMine)}\n翻开 ${coordinate(safe)} ${coordinate(otherSafe)}`, other);
+  assert.deepEqual(own().flags, [mine, otherMine]);
+  assert.equal(batch.card.grid.flat()[safe].kind, "open");
+  assert.equal(batch.card.grid.flat()[otherSafe].kind, "open");
+  assert.match(batch.card.caption, /已执行/);
+  assert.match((await send(`标记 ${coordinate(lastMine)} Z99`)).text, /A1–L12/);
+  assert.deepEqual(own().flags, [mine, otherMine]);
+
+  const ended = await send(`标记 ${coordinate(mine)}；翻开 ${coordinate(mine)}；标记 ${coordinate(lastMine)}`);
+  assert.ok(ended.card.lost);
+  assert.match(ended.card.caption, /余 1 步未执行/);
+  assert.deepEqual(own().flags, [otherMine]);
+
+  await command("扫雷", privateChat);
+  assert.equal(parsed("翻开 B3", privateChat).command, "扫雷");
+  const restart = await send("扫雷 重开");
+  assert.equal(restart.card.difficulty, "困难");
+  const [first, second] = own().mines.map(coordinate);
+  const prefixed = await send(`扫雷 标记 ${first}，${second}`);
+  assert.equal(prefixed.card.flagged, "旗帜 2/28");
+});
+
+test("a legacy group resumes the board that members played and a new member can flip a named square", async (t) => {
+  const { group } = await setup(t);
+  const rules = minefieldRules.get("简单");
+  const played = createMinefield(rules);
+  const untouched = createMinefield(rules);
+  played.flags.push(played.mines[0]);
+  changeChat(group, (chat) => { chat.minefield = { "member:one": untouched, "member:two": played }; });
+  const context = { ...group, userId: "new-member" };
+  const index = rules.neighbors.findIndex((_, cell) => !played.mines.includes(cell) && !played.opened.includes(cell));
+  const coordinate = rules.columns[index % rules.size] + (Math.floor(index / rules.size) + 1);
+  const action = parseMessageCommand({
+    kind: "group", rawEventType: "GROUP_MESSAGE_CREATE", content: `<@app> ${coordinate} 翻格`, author: { id: context.userId },
+  }, "app", chatState(context));
+  const reply = await replyFor(action, context);
+  const { minefield } = chatState(context);
+  assert.deepEqual(minefield.shared.mines, played.mines);
+  assert.deepEqual(minefield.shared.flags, played.flags);
+  assert.equal(reply.card.grid.flat()[index].kind, "open");
+  assert.match(reply.card.caption, new RegExp(`已翻开 ${coordinate}`));
+  assert.equal(minefield["member:two"].opened.includes(index), false);
+});
 
 test("server settings are per chat and persist; a group member cannot change them", async (t) => {
   const { command, group, privateChat, path } = await setup(t);
@@ -115,7 +251,10 @@ test("mainland server scope also applies to saved aliases, status and public mar
 test("appearance comparisons include public aliases and keep an observed date", async (t) => {
   const { command } = await setup(t);
   t.mock.method(globalThis, "fetch", async (url) => {
-    if (url.pathname === "/all-appearances/") return new Response('<a href="/appearance/%E7%8B%90%E9%87%91/">狐金</a>');
+    if (url.pathname === "/all-appearances/") return new Response([
+      '<a href="/appearance/%E7%8B%90%E9%87%91/">狐金</a>',
+      '<a href="/appearance/%E7%BA%A2%E5%8F%91%C2%B7%E8%B5%A4%E5%BD%B1/">五红</a>',
+    ].join("\n"));
     if (url.pathname === "/api/appearances/period-changes") return Response.json({}, { status: 403 });
     assert.equal(url.pathname, "/api/appearances/grouped");
     const name = url.searchParams.get("keyword");
@@ -134,7 +273,57 @@ test("appearance comparisons include public aliases and keep an observed date", 
   assert.match(history.text, /满两天有效报价/);
 });
 
-test("team registration uses the sender and chat, and closing needs permission", async (t) => {
+test("account search accepts optional unordered filters and shows official experience and owned looks", async (t) => {
+  const { command, privateChat } = await setup(t);
+  const id = "2026120700123456";
+  const lookNames = ["夜斩白·黯然", "红发·赤影", "定风波·黑枭散羽"];
+  const options = new Map([
+    ["夜斩白", [{ name: lookNames[0], abbr: "黑夜斩白" }, { name: "夜斩白·苍穹", abbr: "蓝夜斩白" }]],
+    ["五红", [{ name: lookNames[1], abbr: "五红" }, { name: "红发·鲛人歌", abbr: "十五红" }]],
+    ["一代黑", [{ name: lookNames[2], abbr: "一代黑" }, { name: "特·舟雨眠礼盒", abbr: "一代黑花朝盒" }]],
+  ]);
+  const filterRequests = [];
+  const listing = { consignment_id: id, server_name: "梦江南", sect: "纯阳", shape: "成男", camp: "浩气盟",
+    state: 5, price: 7_650_000, equipment_point: 25_000, details_count: 63, crawled_ts: 1796645048 };
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const { pathname, searchParams } = new URL(input);
+    if (pathname === "/api/platform/setting/gateways") return marketGatewaysResponse();
+    if (pathname === "/api/roles/appearance-options") return Response.json({ items: options.get(searchParams.get("keyword")) ?? [] });
+    if (pathname === "/all-appearances/") return new Response(`<a href="/appearance/${encodeURIComponent(lookNames[1])}/">五红</a>`);
+    if (pathname === "/api/roles/search") {
+      filterRequests.push(Object.fromEntries(searchParams));
+      if (searchParams.get("apps")?.includes("苍穹")) return Response.json({ items: [] });
+      return Response.json({ items: [listing, { ...listing, consignment_id: "2026120700123458", price: 8_000_001 },
+        { ...listing, consignment_id: "2026120700123459", state: 1 }] });
+    }
+    if (pathname === "/api/roles/appearance-summaries") {
+      assert.ok(JSON.parse(init.body).ids.includes(id));
+      return Response.json({ [id]: { appearances: [{ name: lookNames[1], display_name: "五红" }, { name: "金陵凤", display_name: "一代金" }] } });
+    }
+    assert.equal(pathname, "/api/buyer/goods/list");
+    assert.equal(searchParams.get("goods_type"), "2");
+    return Response.json({ code: 1, data: { list: [{ consignment_id: id, attrs: { role_experience_point: 180_012, role_level: 130 } }] } });
+  });
+  const commandText = "万宝楼 一代黑 80000 成南 夜斩白 五红 纯阳";
+  const parsed = parseMessageCommand({ kind: "c2c", content: commandText, author: { id: "player" } }, "app");
+  const result = await replyFor(parsed, privateChat);
+  assert.equal(result.card.rows.length, 1);
+  assert.deepEqual(result.card.filters.slice(0, 2), ["纯阳", "成男"]);
+  assert.match(result.text, /资历 180,012 · 装分 25,000 · 等级 130/);
+  assert.match(result.text, /五红（红发·赤影）/);
+  assert.match(result.text, /外观 一代金/);
+  assert.match(result.text, /¥76,500/);
+  assert.equal(filterRequests.length, 2);
+  assert.ok(filterRequests.every(({ sect, shape, max_price, app_mode }) => sect === "纯阳" && shape === "成男" && max_price === "8000000" && app_mode === "all"));
+  assert.deepEqual(filterRequests[0].apps.split(",").sort(), [...lookNames].sort());
+  assert.equal((await renderCard(result.card)).readUInt32BE(0), 0x89504e47);
+  await command("万宝楼 纯阳", privateChat);
+  assert.equal(filterRequests.at(-1).max_price, undefined);
+  assert.equal(filterRequests.at(-1).shape, undefined);
+  assert.match((await command("万宝楼 五虹", privateChat)).text, /你可能想查 五红/);
+});
+
+test("one roster serves the whole group and replacing it needs confirmation", async (t) => {
   const { group, command } = await setup(t);
   const id = (await command("开团 2 开荒")).text.match(/团号 ([a-f0-9]{8})/)[1];
   const member = { ...group, userId: "member-2", memberRole: "member" };
@@ -143,7 +332,24 @@ test("team registration uses the sender and chat, and closing needs permission",
   assert.match((await command(`看团 ${id}`, { ...group, targetId: "other-chat" })).text, /找不到/);
   assert.match((await command(`关团 ${id}`, member)).text, /团长/);
   assert.match((await command(`取消报名 ${id}`, member)).text, /已取消/);
-  assert.match((await command(`关团 ${id}`)).text, /已关闭/);
+  assert.match((await command("报名 策T 阿策", member)).text, /开荒.*1\/2 人/);
+  const ask = await command("开团 新团", member);
+  assert.match(ask.text, /覆盖当前团「开荒」/);
+  const code = ask.text.match(/确认开团 ([a-f0-9]{8})/)[1];
+  assert.match((await command(`确认开图 ${code}`)).text, new RegExp(`请发「确认开团 ${code}」`));
+  assert.equal((await command("看团")).card.title, "开荒");
+  assert.match((await command(`确认开团 ${code}`, member)).text, /团长或群管理员/);
+  assert.match((await command("报名 奶秀 阿秀", { ...member, userId: "member-3" })).text, /开荒.*2\/2 人/);
+  assert.match((await command(`取消开团 ${code}`, member)).text, /已撤销/);
+  assert.match((await command(`确认开团 ${code}`)).text, /已失效/);
+  const next = (await command("开团 新团", member)).text.match(/确认开团 ([a-f0-9]{8})/)[1];
+  assert.equal((await command(`确认开团 ${next}`)).card.title, "新团");
+  assert.match((await command(`报名 ${id} 阿策`, member)).text, /已经关闭.*当前团「新团」/);
+  assert.match((await command("报名 策T 阿策", member)).text, /新团.*1\/25 人/);
+  assert.match((await command("报名 奶秀 阿秀", { ...member, userId: "member-3" })).text, /新团.*2\/25 人/);
+  assert.equal((await command(`看团 ${id}`)).card.roster[0].name, "阿策");
+  assert.match((await command("关团", member)).text, /已关闭「新团」/);
+  assert.match((await command("团列表")).text, /暂无开团/);
 });
 
 test("status subscription stores the initial value and proactively sends one state change", async (t) => {
@@ -199,13 +405,11 @@ test("gold uses the official in-sale listings with the selected server and units
   assert.match(reply.text, /万宝楼官方在售/);
 });
 
-test("team plate honors a focused team, booking, role quotas, and slot moves", async (t) => {
+test("team plate honors booking, role quotas, and slot moves", async (t) => {
   const { group, command } = await setup(t);
   const healer = { ...group, userId: "healer", memberRole: "member" };
   const tank = { ...group, userId: "tank", memberRole: "member" };
   assert.match((await command("开团 10 周六大战")).text, /0\/10 人/);
-  await command("开团 小号团");
-  assert.match((await command("团队聚焦 周六大战")).text, /默认团队/);
   assert.match((await command("限坑 奶 1")).text, /最多 1 位/);
   assert.match((await command("留坑 奶 云岚", healer)).text, /已预留 云岚/);
   assert.match((await command("报名 奶 飞星", tank)).text, /治疗名额已满/);
@@ -231,16 +435,21 @@ test("team plate honors a focused team, booking, role quotas, and slot moves", a
 test("existing rosters, including string-only signups, retain their members after a restart", async (t) => {
   const { group, path, command } = await setup(t);
   group.store.update((state) => {
-    state.chats[chatKey(group)] = { teams: { abcdef12: {
-      id: "abcdef12", title: "旧团", capacity: 10, created: Date.now(), owner: group.userId,
-      players: { "member:old-player": "旧成员" },
-    } } };
+    state.chats[chatKey(group)] = { focusedTeam: "abcdef12", lastTeam: { "member:new-player": "abcdef13" }, teams: {
+      abcdef12: { id: "abcdef12", title: "旧团", capacity: 10, created: Date.now() - 100, owner: group.userId,
+        players: { "member:old-player": "旧成员" } },
+      abcdef13: { id: "abcdef13", title: "另一个旧团", capacity: 10, created: Date.now(), owner: group.userId,
+        players: { "member:other-player": "历史成员" } },
+    } };
   });
   assert.equal((await command("看团 旧团")).card.roster[0].name, "旧成员");
   await command("报名 输出 新成员", { ...group, userId: "new-player", memberRole: "member" });
   const reopened = { ...group, store: openState(path) };
   const updated = await command("看团 abcdef12", reopened);
   assert.deepEqual(updated.card.roster.slice(0, 2).map(({ name }) => name), ["旧成员", "新成员"]);
+  const archived = await command("看团 abcdef13", reopened);
+  assert.match(archived.text, /已关闭/);
+  assert.equal(archived.card.roster[0].name, "历史成员");
 });
 
 test("group templates copy quotas and capacity without copying the roster", async (t) => {
@@ -250,7 +459,8 @@ test("group templates copy quotas and capacity without copying the roster", asyn
   await command("开启自动排序 模版团");
   await command("报名 治疗 样本 模版团");
   assert.match((await command("记住配置 模版团")).text, /默认设置/);
-  assert.match((await command("开团 新团")).text, /0\/10 人/);
+  const pending = (await command("开团 新团")).text.match(/确认开团 ([a-f0-9]{8})/)[1];
+  assert.match((await command(`确认开团 ${pending}`)).text, /0\/10 人/);
   assert.match((await command("老板报名 尝试 新团")).text, /老板名额已满/);
 });
 
@@ -472,20 +682,135 @@ test("trade lists distinguish equipment variants by item level, stats and specia
   assert.equal((await renderCard(detail.card)).readUInt32BE(0), 0x89504e47);
 });
 
+test("the separate stone search finds drops and school loot across pages and renders their attributes", async (t) => {
+  const { command } = await setup(t);
+  const link = ({ id, Name }) => {
+    const [table, index] = id.split("_");
+    return `<Text>text="[${Name}]" name="iteminfolink" script="this.dwTabType=${table} this.dwIndex=${index}" </text>`;
+  };
+  const equipment = (id, Name, TypeLabel, labels, RecommendXfs = []) => ({
+    id, Name, TypeLabel, IsEquip: true, Level: 1110, RecommendXfs,
+    attributes: labels.map((label) => ({ label })),
+  });
+  const belt = equipment("7_930001", "答踪带", "腰带", ["加速等级提高374"]);
+  const shirt = equipment("7_930002", "苍黎·濯音衣", "上衣", ["加速等级提高374"], [10448]);
+  const weapon = equipment("6_930001", "延词琴", "琴", ["加速等级提高374", "阴性内功会心等级提高570", "无双等级提高624"], [10447]);
+  const healingWeapon = equipment("6_930003", "尺动琴", "琴", ["内功会心等级提高570", "无双等级提高624"], [10448]);
+  const otherWeapon = equipment("6_930002", "花彻笔", "笔类", ["无双等级提高624"], [10021]);
+  const ring = equipment("8_930001", "合烁戒", "戒指", ["根骨提高136", "内功会心等级提高187", "无双等级提高273"], [10447]);
+  const otherRing = equipment("8_930002", "另一枚戒", "戒指", ["根骨提高136", "内功会心等级提高187", "内功会心效果提高155"], [10448]);
+  const token = { id: "5_930099", Name: "苍黎衣·长歌", Desc: `使用：打开随身商店换取如下装备。${link(shirt)}` };
+  const stone = (id, suffix, ...drops) => ({
+    id, Name: `普通洛阳之战·史朝义·${suffix}`, TypeLabel: "瑰石", Desc: `使用说明${drops.map(link).join("")}`,
+  });
+  const beltStone = stone("5_930001", "甲子", belt, ring);
+  const tokenStone = stone("5_930002", "甲丑", token);
+  const weaponStone = stone("5_930003", "甲寅", weapon, healingWeapon);
+  const otherStone = stone("5_930004", "甲卯", otherWeapon, otherRing);
+  const fill = Array.from({ length: 10 }, (_, i) => stone(`5_${931000 + i}`, `测试${i}`, otherWeapon));
+  const namedItem = { id: "5_930098", Name: "长歌牌子" };
+  const items = [belt, shirt, weapon, healingWeapon, otherWeapon, ring, otherRing,
+    token, beltStone, tokenStone, weaponStone, otherStone, namedItem, ...fill];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const { pathname, searchParams } = new URL(url);
+    if (pathname === "/api/platform/setting/gateways") return marketGatewaysResponse();
+    if (pathname === "/api/item-price/5_930003/detail") return Response.json({ data: { prices: [
+      { server: "梦江南", unit_price: 30000000, created: 1796623000 },
+    ] } });
+    if (pathname.startsWith("/api/item-price/")) return Response.json({ data: { prices: [] } });
+    if (pathname === "/api/cms/pvx/item/group") {
+      return Response.json({ data: [{ items: [{ item_id: namedItem.id, label: namedItem.Name }] }] });
+    }
+    if (pathname.startsWith("/item_merged/name/")) {
+      const keyword = decodeURIComponent(pathname.split("/").at(-1));
+      if (keyword !== "普通洛阳之战") return Response.json({ list: items.filter(({ Name }) => Name === keyword) });
+      return Response.json({
+        pages: 2,
+        list: searchParams.get("page") === "2" ? [weaponStone, otherStone] : [beltStone, tokenStone, ...fill],
+      });
+    }
+    if (pathname.startsWith("/item_merged/id/")) {
+      const ids = decodeURIComponent(pathname.split("/").at(-1)).split(",");
+      if (ids.length === 1 && ids[0] === weaponStone.id) return Response.json({ list: [] });
+      return Response.json({ list: items.filter(({ id }) => ids.includes(id)) });
+    }
+    assert.equal(pathname, "/api/auction/");
+    const params = JSON.parse(init.body);
+    if (params.aggregate_type === "daily") return Response.json([]);
+    return Response.json((params.item_ids ?? [params.item_id]).filter((id) => id !== beltStone.id && id !== weaponStone.id)
+      .map((id) => ({ item_id: id, server: "梦江南", timestamp: 1796622000, price: 15000000 })));
+  });
+
+  const first = await command("交易行瑰石 双梦");
+  assert.equal(first.card.heading, "交易行瑰石");
+  assert.equal(first.card.rows.length, 12);
+  const listedToken = first.card.rows.find(({ id }) => id === tokenStone.id).drops[0];
+  assert.equal(listedToken.name, token.Name);
+  assert.equal(listedToken.options[0].equipment.level, 1110);
+  const pagination = resolveSelection({ pageDelta: 1 }, { items: first.selections, pageContext: first.pageContext, expires: Date.now() + 10000 });
+  assert.equal(pagination.command, "交易行瑰石");
+  const second = await replyFor(pagination);
+  assert.equal(second.pageContext.page, 2);
+  assert.match(second.text, /延词琴.*3,000金.*挂单样本最低/);
+  assert.deepEqual(second.card.rows.find(({ id }) => id === weaponStone.id).drops[0].equipment.stats[0],
+    { label: "加速", value: "374" });
+  assert.match(second.text, /延词琴 1110品 加速 374/);
+  const listImage = await renderCard(second.card);
+  assert.equal(listImage.readUInt32BE(0), 0x89504e47);
+  assert.ok(listImage.readUInt32BE(20) > 400, "drop attributes should have their own space on the list image");
+  const weaponNumber = second.card.rows.find(({ id }) => id === weaponStone.id).number;
+  const selected = resolveSelection({ selection: weaponNumber }, { items: second.selections, expires: Date.now() + 10000 });
+  assert.match((await replyFor(selected)).text, /额外掉落\n延词琴.*\n.*阴性内功会心 570/);
+
+  const reverse = await command("交易行瑰石 双梦 答踪带");
+  assert.equal(reverse.card.title, beltStone.Name);
+  assert.equal(reverse.card.hero.value, "暂无报价样本");
+  assert.deepEqual(reverse.card.drops[0].equipment.stats, [{ label: "加速", value: "374" }]);
+  assert.match(reverse.text, /答踪带 · 1110 品\n加速 374/);
+  assert.equal((await renderCard(reverse.card)).readUInt32BE(0), 0x89504e47);
+
+  const tokenReply = await command("交易行瑰石 双梦 长歌牌子");
+  assert.equal(tokenReply.card.title, tokenStone.Name);
+  assert.equal(tokenReply.card.drops[0].options[0].name, shirt.Name);
+  assert.equal(tokenReply.card.drops[0].options[0].equipment.level, 1110);
+
+  const weaponReply = await command("交易行瑰石 双梦 长歌武器");
+  assert.equal(weaponReply.card.title, weaponStone.Name);
+  assert.equal(weaponReply.card.drops[0].name, weapon.Name);
+  const ringReply = await command("交易行瑰石 双梦 根骨会无戒指");
+  assert.equal(ringReply.card.title, beltStone.Name);
+  assert.deepEqual(ringReply.card.drops.filter(({ matched }) => matched).map(({ name }) => name), [ring.Name]);
+  const combined = await command("交易行瑰石 双梦 莫问会无琴");
+  assert.equal(combined.card.title, weaponStone.Name);
+  assert.deepEqual(combined.card.drops.filter(({ matched }) => matched).map(({ name }) => name), [weapon.Name]);
+  assert.match(combined.text, /延词琴.*符合筛选/);
+  assert.match(combined.text, /阴性内功会心 570 · 无双 624/);
+  assert.ok((await renderCard(combined.card)).readUInt32BE(20) > 400);
+  assert.equal((await command("交易行瑰石 双梦 戒指 + 会心 + 无双 + 根骨")).card.title, beltStone.Name);
+  const exchangeMatch = await command("交易行瑰石 双梦 相知加速上衣");
+  assert.equal(exchangeMatch.card.title, tokenStone.Name);
+  assert.ok(exchangeMatch.card.drops[0].options[0].matched);
+  assert.match((await command("交易行瑰石 双梦 莫问会效琴")).text, /未找到符合/);
+  assert.equal((await command("交易行 双梦 长歌牌子")).card.title, namedItem.Name);
+  assert.equal((await command(`交易行 双梦 ${beltStone.Name}`)).card.drops[0].name, belt.Name);
+  await command("设置默认区服 双梦");
+  assert.equal((await command("交易行瑰石 答踪带")).card.title, beltStone.Name);
+});
+
 test("price subscriptions share the group quota and follow the selected equipment ID", async (t) => {
   const { command, group } = await setup(t);
   const another = { ...group, targetId: "group-2" };
   const admin = { ...group, userId: "member-2", memberRole: "admin" };
   const member = { ...group, userId: "member-3", memberRole: undefined };
   const otherMember = { ...member, userId: "member-4" };
-  const name = "订阅测试冠";
+  const name = "无观冠";
   const [first, second] = ["7_111001", "7_111002"];
   const items = [
     { id: first, Name: name, IsEquip: true, Level: 1280, attributes: [{ label: "内功会心等级提高604" },
       { type: "atSkillEventHandler", label: "增加会心的测试特效" }] },
     { id: second, Name: name, IsEquip: true, Level: 1280, attributes: [{ label: "内功破防等级提高604" }] },
   ];
-  let listingPrice = 120_000_000;
+  let listingPrice = 820_000_000;
   const queriedListings = [];
   const batches = [];
   let appearanceReads = 0;
@@ -522,13 +847,18 @@ test("price subscriptions share the group quota and follow the selected equipmen
     return Response.json([{ item_id: second, server, timestamp: now - 1000, price: 90_000_000 },
       { item_id: first, server, timestamp: now, price: 1 }]);
   });
-  const asked = await command(`订阅交易行 双梦 ${name} 1万金`, member);
+  const input = `订阅 交易行 ${name} 80000`;
+  assert.match((await command(input, member)).text, /^用法 订阅交易行/);
+  assert.match((await command("设置默认区服 双梦")).text, /默认区服已设为 梦江南/);
+  const parsed = parseMessageCommand({ kind: "group", rawEventType: "GROUP_AT_MESSAGE_CREATE",
+    content: `<@app> ${input}`, author: { id: member.userId } }, "app", chatState(member));
+  const asked = await replyFor(parsed, member);
   assert.match(asked.text, /1280品.*会心 604.*特效.*#7_111001/);
   assert.match(asked.text, /1280品.*破防 604.*#7_111002/);
   assert.equal(asked.selections.length, 2);
   assert.equal(chatState(group).subscriptions, undefined);
   const selected = resolveSelection(parseCommand("1"), { items: asked.selections, expires: Date.now() + 60_000 });
-  assert.match((await replyFor(selected, member)).text, /会心 604.*#7_111001/);
+  assert.match((await replyFor(selected, member)).text, /会心 604.*#7_111001 ≤ 80,000金/);
   assert.match((await command(`订阅交易行 双梦 id_${second} 10000金`, admin)).text, /破防 604.*#7_111002/);
   assert.match((await replyFor(selected, another)).text, /已订阅/);
   assert.match((await command("订阅外观 狐金 20000元", member)).text, /已订阅/);
@@ -556,10 +886,10 @@ test("price subscriptions share the group quota and follow the selected equipmen
   await checkPriceSubscriptions(group.store, notify);
   assert.equal(sent.length, count);
 
-  listingPrice = 100_000_000;
+  listingPrice = 800_000_000;
   await checkPriceSubscriptions(group.store, notify);
   assert.deepEqual(sent.slice(count).map(({ sub }) => sub.targetId).sort(), [group.targetId, another.targetId]);
-  assert.match(sent.at(-1).text, /会心 604.*#7_111001[\s\S]*挂单样本最低价 10,000金/);
+  assert.match(sent.at(-1).text, /会心 604.*#7_111001[\s\S]*挂单样本最低价 80,000金/);
   const own = sent.find(({ sub }) => sub.itemId === first && sub.targetId === group.targetId).sub;
   assert.match((await command(`取消订阅 ${own.id}`, otherMember)).text, /自己创建/);
   assert.match((await command(`取消订阅 ${own.id}`, member)).text, /已取消/);

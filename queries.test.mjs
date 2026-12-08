@@ -38,6 +38,36 @@ test("preserves the difference between listing, preview and offer records", () =
   assert.equal(reply.card.rows[2].label, "梦江南 · 收购");
 });
 
+test("typos across all command families get suggestions while ordinary chat stays quiet", async () => {
+  const ask = (content) => parseMessageCommand({ kind: "group", rawEventType: "GROUP_MESSAGE_CREATE", content }, "app", {});
+  for (const content of ["瑰石交易行 莫问琴", "瑰石 交易行 莫问琴", "交易行贵石 莫问琴"]) {
+    const reply = await replyFor(ask(content));
+    assert.match(reply.text, /请发「交易行瑰石 莫问琴」/);
+    assert.match(reply.text, /交易行瑰石 双梦 莫问琴/);
+  }
+  const cases = [
+    ["万宝喽 成男 五红", "万宝楼 成男 五红"], ["万 宝楼 纯阳", "万宝楼 纯阳"],
+    ["绑订角色 双梦 喵喵", "绑定角色 双梦 喵喵"], ["订阅 交易杭 双梦 无观冠 80000", "订阅交易行 双梦 无观冠 80000"],
+    ["订阅取消 abcd1234", "取消订阅 abcd1234"], ["确认开图 abcd1234", "确认开团 abcd1234"],
+    ["开团确认 abcd1234", "确认开团 abcd1234"], ["团队 公告 晚八点", "团队公告 晚八点"],
+    ["抱名 奶花 角色名", "报名 奶花 角色名"], ["外观必价 狐金 五红", "外观比价 狐金 五红"],
+    ["功能列标", "功能列表"], ["维互公告", "维护公告"], ["扫擂 困难", "扫雷 困难"], ["下壹页", "下一页"],
+    ["试炼秒殇 20", "试炼秒伤 20"],
+  ];
+  for (const [input, expected] of cases) {
+    const message = input.startsWith("抱名") ? `<@app> ${input}` : input;
+    assert.ok((await replyFor(ask(message))).text.includes(`「${expected}」`), input);
+    assert.ok(ask(message).usage, input);
+  }
+  assert.equal(ask("交易行 双梦 瑰石").command, "交易行");
+  assert.deepEqual(ask("订阅 外观名 20000"), { command: "订阅外观", args: ["外观名", "20000"] });
+  assert.equal(ask("订阅 交易行 双梦 无观冠 80000").command, "订阅交易行");
+  assert.equal(ask("团队 公告 晚八点").command, "团队公告");
+  assert.equal(ask("今天先看看交易行"), null);
+  assert.equal(ask("楼下等你"), null);
+  assert.match((await replyFor(ask("/无此指令"))).text, /功能列表/);
+});
+
 test("routes QQ SDK group events with or without a mention", () => {
   const qqMessage = {
     id: "message-id",
@@ -182,4 +212,47 @@ test("passes the requested item and server to JX3API and handles a body-level au
     return Response.json({ status: 401, detail: "禁止访问，请提供 token" });
   });
   assert.match((await replyFor(parseCommand("外观 梦江南 狐金"))).text, /Token 无效或权限不足/);
+});
+
+test("queries trial DPS by floor and renders clear and perfect targets from the authenticated response", async (t) => {
+  const previousToken = process.env.JX3API_TOKEN;
+  process.env.JX3API_TOKEN = "test-credential";
+  t.after(() => {
+    if (previousToken === undefined) delete process.env.JX3API_TOKEN;
+    else process.env.JX3API_TOKEN = previousToken;
+  });
+  const group = { kind: "group", rawEventType: "GROUP_MESSAGE_CREATE", content: "试炼秒伤 第２０层" };
+  assert.deepEqual(parseMessageCommand(group, "test-app"), { command: "试炼秒伤", args: ["第２０层"] });
+  const ask = (content) => replyFor(parseMessageCommand({ ...group, content }, "test-app"));
+  let payload;
+  const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url.origin, "https://www.jx3api.com");
+    assert.equal(url.pathname, "/trial/bosses");
+    assert.equal(url.search, "?floor=20");
+    assert.equal(options.headers.get("token"), "test-credential");
+    return Response.json(payload);
+  });
+  assert.match((await ask("试炼秒伤")).text, /试炼秒伤 20/);
+  assert.match((await ask("试炼秒伤 0")).text, /试炼秒伤 20/);
+  assert.equal(fetch.mock.callCount(), 0);
+
+  payload = { status: 200, detail: { season: "测试赛季", floor: 20, bosses: [
+    { boss: "首领甲", hp: 900000, clearDps: 5000, perfectDps: 9000 },
+    { boss: "首领乙", hp: "1200000", clearDps: 10000, perfectDps: null },
+  ] } };
+  const { card, text } = await ask(group.content);
+  assert.equal(card.title, "第 20 层 · 测试赛季");
+  assert.deepEqual(card.columns, ["首领 / 气血 / 通关秒伤", "完美秒伤"]);
+  assert.deepEqual(card.rows, [
+    { label: "首领甲", detail: "气血 900,000 · 通关 5,000", value: "9,000" },
+    { label: "首领乙", detail: "气血 1,200,000 · 通关 10,000", value: "—" },
+  ]);
+  assert.match(text, /通关 5,000 · 完美 9,000/);
+  assert.match(text, /理论秒伤/);
+  assert.equal((await renderCard(card)).readUInt32BE(0), 0x89504e47);
+
+  payload.detail.floor = 19;
+  assert.match((await ask("试炼秒伤 20")).text, /暂无第 20 层/);
+  payload = { status: 401, detail: "禁止访问，请提供 token" };
+  assert.match((await ask("试炼秒伤 20")).text, /LV\.1/);
 });

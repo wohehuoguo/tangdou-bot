@@ -4,7 +4,6 @@ import { professionFor } from "./professions.mjs";
 
 const minute = 60_000;
 const day = 24 * 60 * minute;
-const maxTeams = 20;
 const teamId = () => randomBytes(4).toString("hex");
 const displayDate = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "short" });
 const roles = new Map([
@@ -17,7 +16,7 @@ const currentRole = (value) => roles.get(normalize(value ?? ""));
 const positionLabel = (slot) => `${Math.floor((slot - 1) / 5) + 1}${(slot - 1) % 5 + 1}`;
 
 export const teamCommands = [
-  "开团", "团列表", "团队助手", "看团", "我的团队", "报名", "老板报名", "取消报名",
+  "开团", "确认开团", "取消开团", "团列表", "团队助手", "看团", "我的团队", "报名", "老板报名", "取消报名",
   "留坑", "取消预留", "团队附言", "团队移动", "团队排序", "团队开关", "开启自动排序", "关闭自动排序",
   "记住配置", "关闭记住配置",
   "限坑", "取消限坑", "团队统计", "团队聚焦", "团队顺序", "团队转让", "团队黑本",
@@ -25,7 +24,8 @@ export const teamCommands = [
 ];
 const guide = [
   "【糖豆包 · 团队助手】",
-  "开团 周六大战 · 开团 10 开荒 · 团列表 · 看团 周六大战",
+  "开团 周六大战 · 开团 10 开荒 · 看团",
+  "每群只有一个当前团。已有团时，按提示确认覆盖，原团和名单可通过团号查看。",
   "报名 策T 角色名 · 报名 奶花 角色名 · 报名 剑纯 角色名 · 老板报名 角色名",
   "留坑 苍T · 取消预留 · 取消报名 · 我的团队 · 团队统计",
   "团长可发 团队公告 开团前上线 · 团队定时 明天 20:00 · 关闭报名",
@@ -36,10 +36,10 @@ function isRecent(team, now) {
   return (team.expires ?? team.created + 7 * day) > now;
 }
 
-function sortedTeams(chat, now = Date.now()) {
-  const order = new Map((chat.teamOrder ?? []).map((id, index) => [id, index]));
-  return Object.values(chat.teams ?? {}).filter((team) => !team.closed && isRecent(team, now))
-    .sort((a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity) || b.created - a.created);
+function openTeams(chat, now) {
+  const teams = Object.values(chat.teams ?? {}).filter((team) => !team.closed && isRecent(team, now));
+  return teams.sort((a, b) => Number(b.id === chat.focusedTeam) - Number(a.id === chat.focusedTeam)
+    || b.created - a.created || a.id.localeCompare(b.id));
 }
 
 function positionNumber(input, capacity) {
@@ -75,10 +75,11 @@ function filterTarget(chat, visible, input, now) {
     return exact && isRecent(exact, now) ? exact : undefined;
   }
   if (/^[1-9]\d?$/.test(normalized)) return visible[Number(normalized) - 1];
-  return visible.find((team) => normalize(team.title) === normalized);
+  return visible.find((team) => normalize(team.title) === normalized)
+    ?? Object.values(chat.teams ?? {}).find((team) => isRecent(team, now) && normalize(team.title) === normalized);
 }
 
-function teamSelection(chat, visible, args, context, now, wholeTarget, joining) {
+function teamSelection(chat, visible, args, now, wholeTarget, joining) {
   const find = (value) => filterTarget(chat, visible, value, now);
   if (wholeTarget && args.length) return { team: find(args.join(" ")), detail: [] };
   const first = args[0];
@@ -94,10 +95,7 @@ function teamSelection(chat, visible, args, context, now, wholeTarget, joining) 
       }
     }
   }
-  const team = visible.find(({ id }) => id === chat.focusedTeam)
-    ?? visible.find(({ id }) => id === chat.lastTeam?.[memberKey(context)])
-    ?? visible.reduce((latest, entry) => !latest || entry.created > latest.created ? entry : latest, undefined);
-  return { team, detail: args };
+  return { team: visible[0], detail: args };
 }
 
 function formatTeam(team) {
@@ -109,7 +107,7 @@ function formatTeam(team) {
   const status = team.closed ? "已关闭" : team.registrationClosed ? "暂停报名" : "报名中";
   const title = `【${team.title}】团号 ${team.id} · ${occupied.length}/${team.capacity} 人 · ${status}`;
   const time = team.scheduledAt ? `开团 ${displayDate.format(team.scheduledAt)}` : "";
-  const note = team.closed || team.registrationClosed ? "" : `报名 ${team.id} 职业 角色名 · 取消报名 ${team.id}`;
+  const note = team.closed || team.registrationClosed ? "" : "报名 职业 角色名 · 取消报名";
   const lines = occupied.map((entry) => [
     `${positionLabel(entry.slot)} ${entry.name}`, entry.profession?.label ?? "待填职业",
     entry.role, entry.reserved && "预留", entry.note,
@@ -134,42 +132,56 @@ function formatTeam(team) {
   };
 }
 
-function listTeams(chat, visible, member) {
-  const teams = member ? visible.filter((team) => !!team.players?.[member]) : visible;
-  if (!teams.length) return member ? "你还没有报名或预留本群的团队。"
-    : "本群暂无招募中的团。发「开团 周六大战」创建。";
-  return [
-    member ? "【我参加的本群团队】" : "【本群团队列表】",
-    ...teams.map((team) => {
-      const time = team.scheduledAt ? displayDate.format(team.scheduledAt) : "";
-      const status = team.registrationClosed ? "暂停报名" : "";
-      const number = visible.indexOf(team) + 1;
-      return [`${number}. ${team.title}${chat.focusedTeam === team.id ? "（默认）" : ""}`,
-        team.id, `${Object.keys(team.players ?? {}).length}/${team.capacity} 人`, time, status].filter(Boolean).join(" · ");
-    }),
-    "发「看团 团名」或「看团 序号」查看。",
-  ].join("\n");
+function mayEditTeam(context, team) {
+  return team.owner === context.userId || mayManage(context);
 }
 
-function createTeam(context, args, now, chat, visible) {
+function requestTeam(context, args, now, chat, current) {
   const explicitSize = /^\d{1,2}$/.test(args[0] ?? "");
   const template = chat.teamTemplate ?? {};
   const capacity = explicitSize ? Number(args[0]) : template.capacity ?? 25;
   const title = args.slice(explicitSize ? 1 : 0).join(" ");
   if (capacity < 2 || capacity > 25 || !title || title.length > 50) return "发「开团 周六大战」或「开团 10 开荒」，人数可设为 2–25。";
-  if (visible.some((team) => normalize(team.title) === normalize(title))) return "本群已有同名团队。可换个名称，或发「看团 团名」。";
-  if (visible.length >= maxTeams) return `本群已有 ${maxTeams} 个团队，可先关闭已经结束的团。`;
+  if (!current) return createTeam(context, now, chat, { title, capacity, owner: context.userId });
+  const request = { id: teamId(), previousId: current.id, title, capacity, owner: context.userId, expires: now + 3 * minute };
+  changeChat(context, (draft) => { draft.teamReplacement = request; });
+  const count = Object.keys(current.players ?? {}).length;
+  return `开「${title}」将覆盖当前团「${current.title}」（已占 ${count}/${current.capacity} 位）。旧名单会保留在团号 ${current.id}，新团需要重新报名。\n团长或群管理员可在 3 分钟内发「确认开团 ${request.id}」。发「取消开团 ${request.id}」可撤销。`;
+}
+
+function confirmTeam(context, command, args, now, chat, current) {
+  const request = chat.teamReplacement;
+  if (!request || args.length !== 1 || args[0] !== request.id || request.expires <= now || request.previousId !== current?.id) {
+    return "这条开团申请已失效或确认码不对。请重新发「开团 团名」获取提示。";
+  }
+  if (command === "取消开团") {
+    if (request.owner !== context.userId && !mayEditTeam(context, current)) return "请申请人、团长或群管理员撤销。";
+    changeChat(context, (draft) => { delete draft.teamReplacement; });
+    return "已撤销开团申请，原团继续报名。";
+  }
+  if (!mayEditTeam(context, current)) return "请当前团长或群管理员确认覆盖。";
+  return createTeam(context, now, chat, request);
+}
+
+function createTeam(context, now, chat, { title, capacity, owner }) {
+  const template = chat.teamTemplate ?? {};
   let id;
   do { id = teamId(); } while (chat.teams?.[id]);
   const team = {
-    id, title, capacity, created: now, expires: now + 30 * day, owner: context.userId, players: {},
+    id, title, capacity, created: now, expires: now + 30 * day, owner, players: {},
     autoSort: template.autoSort === true, limits: { ...template.limits },
   };
   changeChat(context, (next) => {
     const teams = next.teams ??= {};
-    for (const saved of Object.values(teams)) if (!isRecent(saved, now)) delete teams[saved.id];
+    for (const saved of Object.values(teams)) {
+      if (!isRecent(saved, now)) delete teams[saved.id];
+      else saved.closed = true;
+    }
     teams[id] = team;
-    (next.lastTeam ??= {})[memberKey(context)] = id;
+    delete next.teamReplacement;
+    delete next.focusedTeam;
+    delete next.lastTeam;
+    delete next.teamOrder;
   });
   return formatTeam(team);
 }
@@ -241,7 +253,6 @@ function signup(command, team, args, context, canEdit) {
   changeChat(context, (chat) => {
     const teamNow = chat.teams[team.id];
     saveRoster(teamNow, teamNow.autoSort ? arrange(current, team.capacity) : current);
-    (chat.lastTeam ??= {})[key] = team.id;
   });
   const saved = chatState(context).teams[team.id];
   const savedSlot = saved.players[entryKey].slot;
@@ -318,22 +329,34 @@ export function teams(command, args, context) {
   if (command === "团队助手") return guide;
   if (context?.scope !== "group") return "开团和报名请在 QQ 群内使用。";
   const now = Date.now();
-  const chat = chatState(context);
-  const visible = sortedTeams(chat, now);
+  let chat = chatState(context);
+  const [current, ...older] = openTeams(chat, now);
+  if (older.length) {
+    changeChat(context, (draft) => {
+      for (const team of older) draft.teams[team.id].closed = true;
+      delete draft.lastTeam;
+      delete draft.teamOrder;
+    });
+    chat = chatState(context);
+  }
+  const visible = current ? [current] : [];
   const key = memberKey(context);
-  if (command === "团列表") return listTeams(chat, visible);
-  if (command === "我的团队") return listTeams(chat, visible, key);
-  if (command === "开团") return createTeam(context, args, now, chat, visible);
+  if (command === "团列表") return current ? formatTeam(current) : "本群暂无开团。发「开团 周六大战」创建。";
+  if (command === "我的团队") return current?.players?.[key] ? formatTeam(current) : "你还没有报名或预留本群的当前团。";
+  if (command === "开团") return requestTeam(context, args, now, chat, current);
+  if (command === "确认开团" || command === "取消开团") return confirmTeam(context, command, args, now, chat, current);
   if (command === "关全团") {
     if (!mayManage(context)) return "请群主或管理员关闭本群的全部团队。";
     if (args[0] !== "确认") return "发「关全团 确认」关闭本群所有团队。";
-    changeChat(context, (draft) => { for (const team of visible) draft.teams[team.id].closed = true; });
+    if (current) changeChat(context, (draft) => {
+      draft.teams[current.id].closed = true;
+      delete draft.teamReplacement;
+    });
     return `已关闭本群 ${visible.length} 个团队。`;
   }
   if (command === "团队聚焦" && args.join(" ") === "清除") {
     if (!mayManage(context)) return "请群主或管理员清除本群的默认团队。";
-    changeChat(context, (draft) => delete draft.focusedTeam);
-    return "已清除本群的默认团队。";
+    return current ? `本群当前团是「${current.title}」，报名会进入这个团。` : "本群暂无开团。";
   }
   if (command === "关闭记住配置") {
     if (!mayManage(context)) return "请群主或管理员清除本群的默认开团配置。";
@@ -343,12 +366,12 @@ export function teams(command, args, context) {
   const selectOnly = targetOnly.has(command) || (optionalTarget.has(command) && args.length > 0
     && !/^\d{1,2}$/.test(args.join(" ")) && Boolean(filterTarget(chat, visible, args.join(" "), now)));
   const joining = signupCommands.has(command);
-  const { team, detail } = teamSelection(chat, visible, args, context, now, selectOnly, joining);
+  const { team, detail } = teamSelection(chat, visible, args, now, selectOnly, joining);
   if (!team) return "找不到这个团。可以发「团列表」查看，或发「开团 周六大战」创建。";
   if (command === "看团") return formatTeam(team);
   if (command === "团队统计") return typeStats(team);
-  if (team.closed) return "这个团已经关闭。";
-  const canEdit = team.owner === context.userId || mayManage(context);
+  if (team.closed) return current && joining ? `这个团已经关闭。发「报名 职业 角色名」可报名当前团「${current.title}」。` : "这个团已经关闭。";
+  const canEdit = mayEditTeam(context, team);
   if (managersOnly.has(command) && !canEdit) return command === "关团" ? "团长或群管理员可以关团。" : "这项设置由团长或群管理员修改。";
   if (joining) return signup(command, team, detail, context, canEdit);
   if (["取消报名", "取消预留"].includes(command)) return withdraw(command, team, detail, context, canEdit);
@@ -358,6 +381,7 @@ export function teams(command, args, context) {
     edit((draft, all) => {
       draft.closed = true;
       if (all.focusedTeam === draft.id) delete all.focusedTeam;
+      delete all.teamReplacement;
     });
     return `已关闭「${team.title}」。`;
   }
@@ -375,18 +399,7 @@ export function teams(command, args, context) {
     edit((draft) => { draft.registrationClosed = command === "关闭报名"; });
     return `「${team.title}」已${command}，原有名单保留。`;
   }
-  if (command === "团队聚焦") {
-    edit((_draft, all) => { all.focusedTeam = team.id; });
-    return `「${team.title}」已设为本群默认团队。`;
-  }
-  if (command === "团队顺序") {
-    const position = Number(detail[0]);
-    if (detail.length !== 1 || !Number.isInteger(position) || position < 1 || position > visible.length) return "发「团队顺序 序号 [团名]」，序号可在团列表查看。";
-    const ids = visible.map(({ id }) => id).filter((id) => id !== team.id);
-    ids.splice(position - 1, 0, team.id);
-    edit((_draft, all) => { all.teamOrder = ids; });
-    return `「${team.title}」已移动到团队列表第 ${position} 位。`;
-  }
+  if (command === "团队聚焦" || command === "团队顺序") return `本群当前团是「${team.title}」，报名会进入这个团。`;
   if (command === "团队人数") {
     const capacity = Number(detail[0]);
     const entries = roster(team).filter((entry) => entry.key);
@@ -403,7 +416,6 @@ export function teams(command, args, context) {
   if (command === "团队改名") {
     const newName = detail.join(" ");
     if (!newName || newName.length > 50) return "发「团队改名 团号 新名称」。";
-    if (visible.some((other) => other.id !== team.id && normalize(other.title) === normalize(newName))) return "本群已有同名团队。";
     edit((draft) => { draft.title = newName; });
     return `团号 ${team.id} 已改名为「${newName}」。`;
   }
@@ -488,29 +500,28 @@ export function teams(command, args, context) {
 }
 
 export async function checkTeamReminders(store, notify, now = Date.now()) {
-  for (const [key, chat] of Object.entries(store.read().chats)) {
+  for (const key of Object.keys(store.read().chats)) {
     if (!key.startsWith("group:")) continue;
-    for (const saved of Object.values(chat.teams ?? {})) {
-      const current = () => store.read().chats[key]?.teams?.[saved.id];
-      const team = current();
-      const reminder = team?.reminder;
-      if (!reminder || team.closed || (reminder.at > now) || (now - reminder.at > 15 * minute)
-        || reminder.sentAt || reminder.retryAfter > now) continue;
-      try {
-        const counts = Object.keys(team.players ?? {}).length;
-        await notify({ scope: "group", targetId: key.slice(6) }, [
-          `【开团提醒】${team.title} · ${displayDate.format(reminder.at)}`,
-          `已占 ${counts}/${team.capacity} 个位置 · 看团 ${team.id}`,
-          team.announcement,
-        ].filter(Boolean).join("\n"));
-        if (current()?.reminder?.id === reminder.id) {
-          store.update((state) => { state.chats[key].teams[team.id].reminder.sentAt = now; });
-        }
-      } catch {
-        if (current()?.reminder?.id === reminder.id) {
-          store.update((state) => { state.chats[key].teams[team.id].reminder.retryAfter = now + 2 * minute; });
-        }
-      }
+    const current = () => openTeams(store.read().chats[key] ?? {}, now)[0];
+    const team = current();
+    const reminder = team?.reminder;
+    if (!reminder || reminder.at > now || now - reminder.at > 15 * minute
+      || reminder.sentAt || reminder.retryAfter > now) continue;
+    let outcome;
+    try {
+      const counts = Object.keys(team.players ?? {}).length;
+      await notify({ scope: "group", targetId: key.slice(6) }, [
+        `【开团提醒】${team.title} · ${displayDate.format(reminder.at)}`,
+        `已占 ${counts}/${team.capacity} 个位置 · 看团 ${team.id}`,
+        team.announcement,
+      ].filter(Boolean).join("\n"));
+      outcome = { sentAt: now };
+    } catch {
+      outcome = { retryAfter: now + 2 * minute };
+    }
+    const latest = current();
+    if (latest?.id === team.id && latest.reminder?.id === reminder.id) {
+      store.update((state) => Object.assign(state.chats[key].teams[team.id].reminder, outcome));
     }
   }
 }

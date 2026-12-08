@@ -1,0 +1,363 @@
+import { canonicalServer } from "./features.mjs";
+import { auctionHourlyQuotes, auctionPageSize, cachedHistory, compactCoin, dateLabel, fetchJson, getItems } from "./game.mjs";
+import { chatState } from "./state.mjs";
+
+const box = "https://node.jx3box.com";
+const recipeTables = "https://raw.githubusercontent.com/HornCopper/Inkar-Suki/HEAD/src/assets/source/jx3/tabs/recipe/";
+const craftTypes = new Map([
+  ["cooking", "烹饪"], ["medicine", "制药"], ["founding", "铸造"], ["tailoring", "缝纫"], ["furniture", "梓匠"],
+]);
+const craftAliases = new Map([...Array.from(craftTypes, ([type, name]) => [name, type]), ["医术", "medicine"], ["锻造", "founding"]]);
+const minute = 60_000;
+const day = 24 * 60 * minute;
+const maxQuoteAge = 2 * day;
+const probabilityScale = 1_048_576;
+const sources = {
+  cost: "魔盒 · 正式服配方、商店金币价及交易行小时采样",
+  rank: "魔盒 · 当季配方 · 近 48 小时行情 · 税前估算",
+  enchant: "魔盒 · 正式服技艺配方、附魔词条及交易行小时采样",
+};
+const number = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 3 });
+const itemsKey = (type, id) => Number(type) > 0 && Number(id) > 0 ? `${type}_${id}` : "";
+const normalName = (s) => s.normalize("NFKC").replace(/\s+/gu, "");
+export const craftCommands = ["成本", "成本排行", "交易行附魔"];
+
+function endpoint(path, params = {}) {
+  const url = new URL(path, box);
+  url.search = new URLSearchParams({ client: "std", ...params });
+  return url;
+}
+
+async function inBatches(values, size, run) {
+  const results = [];
+  for (let index = 0; index < values.length; index += 4 * size) {
+    const group = Array.from({ length: Math.min(4, Math.ceil((values.length - index) / size)) }, (_, i) =>
+      run(values.slice(index + i * size, index + (i + 1) * size)));
+    results.push(...await Promise.all(group));
+  }
+  return results;
+}
+
+function recipeIndex(type) {
+  return cachedHistory("craft-index:" + type, 6 * 60 * minute, async () => {
+    const rows = await fetchJson(endpoint("/manufactures", { type, mode: "simple" }));
+    if (!Array.isArray(rows)) throw new Error("invalid craft index");
+    return rows.flatMap((row) => {
+      const product = itemsKey(row.CreateItemType1, row.CreateItemIndex1);
+      return product && Number(row.ID) > 0 && typeof row.Name === "string"
+        ? [{ type, id: Number(row.ID), name: row.Name, product, icon: row.IconID, quality: row.Quality, level: row.nLevel }] : [];
+    });
+  });
+}
+
+async function readRecipeTable(name) {
+  const response = await fetch(new URL(name + ".tab", recipeTables), { signal: AbortSignal.timeout(6000) });
+  if (!response.ok) throw new Error("recipe table unavailable");
+  const [header, ...lines] = new TextDecoder("gb18030").decode(await response.arrayBuffer()).split(/\r?\n/u);
+  const columns = header.replace(/^\uFEFF/u, "").split("\t");
+  if (columns[0] !== "ID" || !columns.includes("Name")) throw new Error("invalid recipe table");
+  const rows = new Map();
+  for (const line of lines) {
+    if (!/^\d+\t/u.test(line)) continue;
+    const fields = line.split("\t");
+    const row = Object.fromEntries(columns.map((column, index) => [column, fields[index]]));
+    rows.set(Number(row.ID), row);
+  }
+  if (!rows.size) throw new Error("empty recipe table");
+  return rows;
+}
+
+function normalizeRecipe(index, row, season = row.nDlc) {
+  const materials = new Map();
+  const outputs = new Map();
+  for (let slot = 1; slot <= 8; slot++) {
+    const material = itemsKey(row["RequireItemType" + slot], row["RequireItemIndex" + slot]);
+    const count = Number(row["RequireItemCount" + slot]);
+    if (material && count > 0) materials.set(material, (materials.get(material) ?? 0) + count);
+    const output = itemsKey(row["CreateItemType" + slot], row["CreateItemIndex" + slot]);
+    const min = Number(row["CreateItemMin" + slot]);
+    const max = Number(row["CreateItemMax" + slot]) || min;
+    const probability = Number(row["CreateItemProbability" + slot] ?? probabilityScale) / probabilityScale;
+    if (!output || !(min > 0) || !(probability > 0 && probability <= 1)) continue;
+    const previous = outputs.get(output);
+    outputs.set(output, { min: previous ? Math.min(previous.min, min) : min, max: previous ? Math.max(previous.max, max) : max,
+      expected: ((min + max) / 2) * probability + (previous?.expected ?? 0) });
+  }
+  return { ...index, energy: Number(row.CostVigor) || 0, stamina: Number(row.CostStamina) || 0,
+    experience: Number(row.Exp) || 0, season: Number(season) || 0, materials, outputs };
+}
+
+function completeCatalog(type) {
+  return cachedHistory("craft-details:" + type, 6 * 60 * minute, async () => {
+    const table = type[0].toUpperCase() + type.slice(1);
+    const [index, recipes, displayed] = await Promise.all([
+      recipeIndex(type), readRecipeTable(table), readRecipeTable(table + "Display"),
+    ]);
+    const entries = index.flatMap((item) => {
+      const row = recipes.get(item.id);
+      const display = displayed.get(item.id);
+      if (!row || !display || display.bHide === "1" || itemsKey(row.CreateItemType1, row.CreateItemIndex1) !== item.product) return [];
+      return [normalizeRecipe(item, row, display.nDlc)];
+    });
+    if (!entries.length && index.length) throw new Error("recipe catalog out of sync");
+    return { entries, missing: index.length - entries.length };
+  });
+}
+
+async function currentCraftRecipes(types) {
+  const catalogs = await Promise.all([...craftTypes.keys()].map(async (type) => ({ type, ...await completeCatalog(type) })));
+  const season = Math.max(0, ...catalogs.flatMap(({ entries }) => entries.map((recipe) => recipe.season)));
+  if (!season) throw new Error("craft season not available");
+  const selected = catalogs.filter(({ type }) => types.includes(type));
+  const entries = selected.flatMap(({ entries }) => entries.filter((recipe) => recipe.season === season));
+  return { season, entries, missing: selected.reduce((sum, item) => sum + item.missing, 0) };
+}
+
+async function readNPCPrices(ids) {
+  const selected = ids.filter((id) => id.startsWith("5_"));
+  const rows = (await inBatches(selected, 80, async (group) => {
+    const result = await fetchJson(endpoint("/craft/price", { ids: group.map((id) => id.slice(2)).join(",") }));
+    if (!Array.isArray(result)) throw new Error("invalid craft shop prices");
+    return result;
+  })).flat();
+  const prices = new Map();
+  for (const row of rows) {
+    const price = Number(row.Price);
+    const id = itemsKey(5, row.ItemIndex);
+    const otherCurrencies = ["CoinAmount1", "ItemCount1", "Contribution", "Prestige", "AchievementPoint", "MentorValue",
+      "Justice", "ExamPrint", "ArenaAward", "ActivityAward"].some((key) => Number(row[key]) > 0);
+    if (!id || !(price > 0) || row.IsValid === false || otherCurrencies) continue;
+    if (!prices.has(id)) prices.set(id, []);
+    prices.get(id).push({ price, stock: Number(row.CountLimit) || -1 });
+  }
+  return prices;
+}
+
+async function auctionSamples(server, ids) {
+  const now = Date.now();
+  const batches = await inBatches(ids, 80, (group) => auctionHourlyQuotes(server, group));
+  return new Map(batches.flatMap((batch) => [...batch].filter(([, quote]) =>
+    quote.timestamp * 1000 >= now - maxQuoteAge && quote.timestamp * 1000 <= now + minute)));
+}
+
+function summarize(recipe, auction, shops) {
+  const materials = [...recipe.materials].map(([id, count]) => {
+    const quote = auction.get(id);
+    const npc = (shops.get(id) ?? []).filter(({ stock }) => stock < 0 || stock >= count);
+    const price = npc.length ? Math.min(...npc.map((row) => row.price)) : Infinity;
+    const best = price < (quote?.price ?? Infinity) ? { price } : quote;
+    return { id, count, quote: best, total: best ? best.price * count : undefined };
+  });
+  const outputs = [...recipe.outputs].map(([id, yieldInfo]) => {
+    const quote = auction.get(id);
+    return { id, ...yieldInfo, quote, total: quote ? quote.price * yieldInfo.expected : undefined };
+  });
+  const totalOf = (rows) => rows.length && rows.every(({ total }) => total !== undefined)
+    ? rows.reduce((sum, { total }) => sum + total, 0) : undefined;
+  const cost = totalOf(materials);
+  const gross = totalOf(outputs);
+  const profit = cost !== undefined && gross !== undefined ? gross - cost : undefined;
+  return { recipe, materials, outputs, cost, gross, profit, perEnergy: profit !== undefined && recipe.energy > 0 ? profit / recipe.energy : undefined };
+}
+
+function profitLabel(amount) {
+  if (amount === undefined) return "缺报价";
+  const rounded = Math.round(amount);
+  if (!rounded) return "0 金";
+  return (rounded > 0 ? "+" : "−") + compactCoin(Math.abs(rounded));
+}
+
+function amountLabel(amount) {
+  return amount === undefined ? "缺报价" : amount === 0 ? "0 金" : compactCoin(Math.round(amount));
+}
+
+function sampleLabel(quote) {
+  if (!quote) return "近 48 小时无报价样本";
+  return quote.timestamp ? `采样 ${dateLabel(quote.timestamp)}` : "NPC 金币价";
+}
+
+function craftId({ type, id }) {
+  return `id_${type}_${id}`;
+}
+
+async function getRecipe(server, query) {
+  const id = query.match(/^id_(cooking|medicine|founding|tailoring|furniture)_(\d+)$/u);
+  const entries = id ? await recipeIndex(id[1]) : (await Promise.all([...craftTypes.keys()].map(recipeIndex))).flat();
+  const key = normalName(query);
+  const exact = entries.filter((recipe) => id ? recipe.id === Number(id[2]) : normalName(recipe.name) === key);
+  const matches = exact.length ? exact : (id ? [] : entries.filter(({ name }) => normalName(name).includes(key)));
+  if (!matches.length) return `没找到「${query}」的制作配方。可用游戏内成品全名，例如「成本 ${server} 馅料」。`;
+  if (matches.length > 1) {
+    const visible = matches.slice(0, auctionPageSize);
+    return {
+      text: [`「${query}」找到 ${matches.length} 个配方，回复序号查看成本。`,
+        ...visible.map((recipe, i) => `${i + 1}. ${recipe.name} · ${craftTypes.get(recipe.type)} ${recipe.level || ""}级`)].join("\n"),
+      selections: visible.map((recipe) => ({ command: "成本", args: [server, craftId(recipe)] })),
+    };
+  }
+  const [recipe] = matches;
+  const raw = await fetchJson(endpoint(`/manufacture/${recipe.type}/${recipe.id}`));
+  if (!raw || Number(raw.ID) !== recipe.id || itemsKey(raw.CreateItemType1, raw.CreateItemIndex1) !== recipe.product) {
+    return `「${recipe.name}」的完整配方暂未同步，请稍后重试。`;
+  }
+  const complete = normalizeRecipe(recipe, raw);
+  return costReply(server, complete);
+}
+
+async function costReply(server, recipe) {
+  const materialIds = [...recipe.materials.keys()];
+  const ids = [...new Set([...materialIds, ...recipe.outputs.keys()])];
+  const [auction, shops, items] = await Promise.all([
+    auctionSamples(server, ids), readNPCPrices(materialIds).catch(() => new Map()), getItems(ids).catch(() => new Map()),
+  ]);
+  const result = summarize(recipe, auction, shops);
+  const tags = [server, craftTypes.get(recipe.type), recipe.level && `${recipe.level} 级`,
+    recipe.energy ? `${recipe.energy} 精力` : recipe.stamina && `${recipe.stamina} 体力`, recipe.experience && `${recipe.experience} 技艺经验`].filter(Boolean);
+  const rowFor = (row, output) => {
+    const metadata = items.get(row.id);
+    const quantity = output ? `预计 ${number.format(row.expected)} 个${row.min !== row.max ? `（${row.min}–${row.max}）` : ""}` : `${row.count} 个`;
+    const label = metadata?.name ?? (row.id === recipe.product ? recipe.name : row.id);
+    return { label, icon: metadata?.icon, quality: metadata?.quality, value: amountLabel(row.total),
+      detail: [quantity, row.quote && `单价 ${amountLabel(row.quote.price)}`, sampleLabel(row.quote)].filter(Boolean).join(" · ") };
+  };
+  const rows = result.materials.map((row) => rowFor(row, false));
+  const outputs = result.outputs.map((row) => rowFor(row, true));
+  const stats = [{ label: "一轮材料成本", value: amountLabel(result.cost) }, { label: "一轮预计收入", value: amountLabel(result.gross) }];
+  if (recipe.energy) stats.push({ label: "每点精力收益", value: result.perEnergy === undefined ? "缺报价" : `${number.format(result.perEnergy / 10_000)} 金` });
+  const hero = { label: "一轮预估利润 · 税前", value: profitLabel(result.profit) };
+  const source = sources.cost;
+  const sections = [{ title: "原料 · 单轮用量", rows }, { title: "产出 · 按期望数量", rows: outputs }];
+  const lines = sections.flatMap(({ title, rows }) => [title, ...rows.map(({ label, value, detail }) => `${label} · ${value} · ${detail}`)]);
+  return {
+    text: [`【成本】${recipe.name}`, tags.join(" · "), `${hero.label} ${hero.value}`,
+      ...stats.map(({ label, value }) => `${label} ${value}`), ...lines, source].join("\n"),
+    card: { type: "成本", title: recipe.name, tags, icon: recipe.icon, quality: recipe.quality, hero, stats, sections, source },
+  };
+}
+
+function rankPrices(server, types) {
+  return cachedHistory(`craft-rank:${server}:${types.join(",")}`, 5 * minute, async () => {
+    const catalog = await currentCraftRecipes(types);
+    const entries = catalog.entries.filter((recipe) => recipe.energy && recipe.materials.size && recipe.outputs.size);
+    const materials = [...new Set(entries.flatMap((recipe) => [...recipe.materials.keys()]))];
+    const ids = [...new Set([...materials, ...entries.flatMap((recipe) => [...recipe.outputs.keys()])])];
+    const [auction, shops] = await Promise.all([auctionSamples(server, ids), readNPCPrices(materials).catch(() => new Map())]);
+    const rows = entries.map((recipe) => summarize(recipe, auction, shops))
+      .filter(({ perEnergy }) => perEnergy !== undefined)
+      .sort((a, b) => b.perEnergy - a.perEnergy || b.profit - a.profit || a.recipe.id - b.recipe.id);
+    return { rows, season: catalog.season, excluded: entries.length - rows.length, matching: catalog.entries.length, missing: catalog.missing };
+  });
+}
+
+function pageSlice(rows, page) {
+  const pages = Math.ceil(rows.length / auctionPageSize);
+  return { pages, slice: page >= 1 && page <= pages ? rows.slice((page - 1) * auctionPageSize, page * auctionPageSize) : [] };
+}
+
+async function rankReply(server, words, page) {
+  const requested = words.map((word) => craftAliases.get(word));
+  if (requested.includes(undefined)) return "可筛选烹饪、制药、铸造、缝纫或梓匠。例如「成本排行 双梦 制药」。";
+  const types = [...craftTypes.keys()].filter((type) => !requested.length || requested.includes(type));
+  const title = requested.length ? types.map((type) => craftTypes.get(type)).join("、") : "全部制造技艺";
+  const { rows, season, excluded, matching, missing } = await rankPrices(server, types);
+  if (!matching) return `「${title}」暂未收录当季配方（配方版本 ${season}）。`;
+  const { pages, slice } = pageSlice(rows, page);
+  if (!rows.length) return `${server} 近 48 小时没有可计算收益的当季${title}配方。缺报价 ${excluded} 条，目录未同步 ${missing} 条。`;
+  if (!slice.length) return `成本排行共 ${pages} 页，发「上一页」或「下一页」翻页。`;
+  const tags = [server, `当季配方版本 ${season}`, `第 ${page}/${pages} 页`, `可算 ${rows.length} 条`, excluded && `缺报价 ${excluded} 条`, missing && `目录未同步 ${missing} 条`].filter(Boolean);
+  const listing = slice.map(({ recipe, cost, profit, perEnergy, materials, outputs }, i) => {
+    const times = [...materials, ...outputs].map(({ quote }) => quote?.timestamp).filter(Boolean);
+    const sampled = times.length ? `最早采样 ${dateLabel(Math.min(...times))}` : "";
+    return {
+      label: recipe.name, icon: recipe.icon, quality: recipe.quality, number: i + 1,
+      value: `${perEnergy > 0 ? "+" : ""}${number.format(perEnergy / 10_000)} 金／精力`,
+      detail: [`${craftTypes.get(recipe.type)} · ${recipe.energy} 精力 · 材料 ${amountLabel(cost)} · 每轮利润 ${profitLabel(profit)}`, sampled].filter(Boolean).join(" · "),
+    };
+  });
+  const note = "回复序号看配方成本，发 上一页 / 下一页 翻页。";
+  return {
+    text: [`【成本排行】${title} · ${tags.join(" · ")}`, ...listing.map(({ number, label, value, detail }) =>
+      `${number}. ${label} · ${value} · ${detail}`), note, sources.rank].join("\n"),
+    card: { type: "成本排行", title, tags, sections: [{ title: "每点精力预估利润", rows: listing }], note, source: sources.rank },
+    selections: slice.map(({ recipe }) => ({ command: "成本", args: [server, craftId(recipe)] })),
+    pageContext: { command: "成本排行", server, name: words.join(" "), page, pages },
+  };
+}
+
+const slotAliases = new Map([
+  ["头", "帽子"], ["头部", "帽子"], ["帽", "帽子"], ["胸", "上衣"], ["衣服", "上衣"], ["腕", "护腕"], ["护臂", "护腕"],
+  ["裤", "下装"], ["裤子", "下装"], ["腿", "下装"], ["鞋", "鞋子"], ["兵", "武器"],
+]);
+
+function enchantCatalog() {
+  return cachedHistory("craft-current-enchants", 6 * 60 * minute, async () => {
+    const { season, entries: recipes } = await currentCraftRecipes(["founding", "tailoring"]);
+    const products = [...new Map(recipes.map((recipe) => [recipe.product, recipe])).values()];
+    const items = new Map((await inBatches(products.map((recipe) => recipe.product), 20, getItems)).flatMap((map) => [...map]));
+    const enchants = products.flatMap((recipe) => {
+      const item = items.get(recipe.product);
+      const enchantId = item?.description?.match(/<ENCHANT\s+(\d+)>/iu)?.[1];
+      return enchantId ? [{ recipe, item, enchantId }] : [];
+    });
+    if (!enchants.length) throw new Error("craft season enchant collection empty");
+    const fields = ["ID", "Name", "AttriName", "Score", ...Array.from({ length: 8 }, (_, i) => "Attribute" + (i + 1) + "ID")];
+    const ids = [...new Set(enchants.map(({ enchantId }) => enchantId))];
+    const details = (await inBatches(ids, 20, async (group) => {
+      const result = await fetchJson(endpoint(`/resource/std/enchant.${group.join(",")}.${fields.join(",")}`));
+      return Array.isArray(result) ? result : [result];
+    })).flat();
+    const byId = new Map(details.map((entry) => [String(entry?.ID), entry]));
+    return { season, entries: enchants.map((entry) => ({ ...entry, effect: byId.get(entry.enchantId) })) };
+  });
+}
+
+async function enchantReply(server, words, page) {
+  const search = words.map((word) => slotAliases.get(word) ?? word);
+  const { entries, season } = await enchantCatalog();
+  const matched = entries.filter(({ recipe, item, effect }) => search.every((word) =>
+    [recipe.name, item.category, craftTypes.get(recipe.type), effect?.AttriName, ...Object.values(effect ?? {})].some((value) =>
+      typeof value === "string" && normalName(value).includes(normalName(word)))));
+  if (!matched.length) return `当季没有符合「${words.join(" ")}」的制作用附魔。可查部位或属性，例如「交易行附魔 ${server} 帽子」或「交易行附魔 ${server} 根骨」。`;
+  const { pages, slice } = pageSlice(matched, page);
+  if (!slice.length) return `附魔共 ${pages} 页，发「上一页」或「下一页」翻页。`;
+  const quotes = await auctionSamples(server, slice.map(({ item }) => item.id)).catch(() => new Map());
+  const rows = slice.map(({ recipe, item, effect }, i) => {
+    const quote = quotes.get(item.id);
+    return { number: i + 1, label: item.name ?? recipe.name, value: quote ? amountLabel(quote.price) : "暂无报价",
+      icon: item.icon ?? recipe.icon, quality: item.quality ?? recipe.quality,
+      detail: [item.category, craftTypes.get(recipe.type), effect?.AttriName ?? "属性未提供", sampleLabel(quote)].filter(Boolean).join(" · ") };
+  });
+  const title = words.join(" ") || "当季制作用附魔";
+  const tags = [server, `当季配方版本 ${season}`, `第 ${page}/${pages} 页`, `共 ${matched.length} 项`];
+  const note = "回复序号看交易行详情，发 上一页 / 下一页 翻页。";
+  return {
+    text: [`【交易行附魔】${title} · ${tags.join(" · ")}`, ...rows.map(({ label, value, detail, number }) =>
+      `${number}. ${label} · ${value} · ${detail}`), note, sources.enchant].join("\n"),
+    card: { type: "交易行附魔", title, tags, sections: [{ title: "当季附魔 · 价格 / 属性", rows }], note, source: sources.enchant },
+    selections: slice.map(({ item }) => ({ server, name: item.id })),
+    pageContext: { command: "交易行附魔", server, name: words.join(" "), page, pages },
+  };
+}
+
+const usage = new Map([
+  ["成本", "成本 双梦 馅料"], ["成本排行", "成本排行 双梦 烹饪"], ["交易行附魔", "交易行附魔 双梦 帽子"],
+]);
+
+export async function craftCommand(command, args, context, settings, _exact, continuation = {}) {
+  let { server, name, page } = continuation;
+  let words = name === undefined || name === "" ? [] : name.split(/\s+/u);
+  if (!server) {
+    words = [...args];
+    const pageToken = command !== "成本" && words.at(-1)?.match(/^第?(\d{1,3})页?$/u);
+    if (pageToken) {
+      page = Number(pageToken[1]);
+      words.pop();
+    }
+    const picked = words.length ? await canonicalServer(context, words[0], { allowJx3Api: false }) : null;
+    if (picked) words.shift();
+    server = picked ?? await canonicalServer(context, settings?.server ?? chatState(context).server, { allowJx3Api: false });
+  }
+  if (!server) return `请带上区服，或先设置默认区服。例如「${usage.get(command)}」。`;
+  if (command === "成本") return words.length ? getRecipe(server, words.join(" ")) : `请填写成品名，例如「成本 ${server} 馅料」。`;
+  return command === "成本排行" ? rankReply(server, words, page ?? 1) : enchantReply(server, words, page ?? 1);
+}

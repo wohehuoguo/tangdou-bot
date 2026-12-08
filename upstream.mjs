@@ -1,5 +1,6 @@
-import { credential } from "./config.mjs";
-import { fetchJson, getMainlandServers, getMarketGateways, officialMarketOrigin } from "./game.mjs";
+import { credential, roleProviderHint } from "./config.mjs";
+import { fetchJson, getMainlandServers, getMarketGateways, officialMarketOrigin, suggestAppearanceNames } from "./game.mjs";
+import { appearanceKey, appearanceTerms } from "./appearance-search.mjs";
 
 const marketOrigin = "https://jx3qaq.cn";
 const gameOrigin = "https://www.jx3api.com";
@@ -145,6 +146,54 @@ export async function adventureGuide(name) {
   ].join("\n");
 }
 
+export async function trialDamage(args) {
+  const floor = Number(args.join("").normalize("NFKC").match(/^(?:第)?([0-9]{1,3})(?:层)?$/)?.[1]);
+  if (!Number.isInteger(floor) || floor < 1 || floor > 120) {
+    return "请发「试炼秒伤 20」查询指定层的通关和完美秒伤。";
+  }
+
+  const type = "试炼秒伤";
+  const token = credential("JX3API_TOKEN");
+  const accessHint = (problem) => roleProviderHint(type, problem, { level: 1 });
+  if (!token) return accessHint();
+
+  let response;
+  try {
+    response = await fetchJson(endpoint(gameOrigin, "/trial/bosses", { floor }), { headers: { token }, redirect: "error" });
+  } catch (error) {
+    if ([401, 403].includes(error.status)) return accessHint("令牌无效或权限不足");
+    return "试炼秒伤数据源暂不可用，请稍后再查。";
+  }
+  const status = Number(response?.status);
+  if ([401, 403].includes(status)) return accessHint("令牌无效或权限不足");
+  const noData = `当前赛季暂无第 ${floor} 层的秒伤数据。`;
+  if ([400, 404, 422].includes(status)) return noData;
+  if (status !== 200) return "试炼秒伤数据源暂不可用，请稍后再查。";
+  const data = response.detail;
+  if (data?.floor != null && Number(data.floor) !== floor) return noData;
+  const metric = (value) => (typeof value === "number" || typeof value === "string")
+    && Number.isFinite(Number(value)) && Number(value) > 0 ? number.format(value) : "—";
+  const bosses = (Array.isArray(data?.bosses) ? data.bosses : []).flatMap((entry) => {
+    if (typeof entry?.boss !== "string" || !entry.boss.trim()) return [];
+    return [{
+      label: entry.boss.trim(), hp: metric(entry.hp), clear: metric(entry.clearDps), perfect: metric(entry.perfectDps),
+    }];
+  });
+  if (!bosses.some(({ clear, perfect }) => clear !== "—" || perfect !== "—")) return noData;
+  const season = (typeof data.season === "string" && data.season.trim()) || "当前赛季";
+  const rows = bosses.map(({ label, hp, clear, perfect }) => ({
+    label, detail: `气血 ${hp} · 通关 ${clear}`, value: perfect,
+  }));
+  const title = `第 ${floor} 层 · ${season}`;
+  const source = "JX3API · 理论秒伤，实战受首领机制影响";
+  const note = bosses.some(({ hp, clear, perfect }) => [hp, clear, perfect].includes("—")) ? "— 表示上游未提供数值" : "";
+  return {
+    text: [`【${type}】${title}`, ...rows.map(({ label, detail, value }) => `${label} · ${detail} · 完美 ${value}`), note, source]
+      .filter(Boolean).join("\n"),
+    card: { type, title, columns: ["首领 / 气血 / 通关秒伤", "完美秒伤"], rows, note, source },
+  };
+}
+
 const protectedFeatures = {
   角色奇遇: { path: "/event/records", params: { full: 0 } },
   近期奇遇: { path: "/event/recent", params: { limit: 8 } },
@@ -189,16 +238,22 @@ export async function protectedGameQuery(command, server, name) {
     : `${command}暂无可展示的记录。`;
 }
 
-export async function searchListings(sect, budget, shape, limit = 5) {
+async function marketPage({ sect, budget, shape, apps, sort = "deadline" }, limit) {
+  const maxPrice = budget === undefined ? undefined : Math.round(budget * 100);
   const url = endpoint(marketOrigin, "/api/roles/search", {
-    sect, shape, max_price: Math.round(budget * 100), status: "on_sale", sort: "deadline", page: 1, page_size: limit,
+    sect, shape, max_price: maxPrice, apps: apps?.join(","), app_mode: apps?.length ? "all" : undefined,
+    status: "on_sale", sort, page: 1, page_size: limit,
   });
   const [response, mainland] = await Promise.all([fetchJson(url), getMainlandServers()]);
   if (!Array.isArray(response?.items)) throw new Error("invalid market results");
   return response.items.filter((item) => /^[\d]{12,22}$/.test(String(item.consignment_id))
-    && mainland.has(item.server_name) && item.sect === sect && (!shape || item.shape === shape)
-    && Number(item.price) > 0 && Number(item.price) <= budget * 100
+    && mainland.has(item.server_name) && (!sect || item.sect === sect) && (!shape || item.shape === shape)
+    && Number(item.price) > 0 && (maxPrice === undefined || Number(item.price) <= maxPrice)
     && Number(item.state) === 5);
+}
+
+export function searchListings(sect, budget, shape, limit = 5) {
+  return marketPage({ sect, budget, shape }, limit);
 }
 
 export function describeListing(item) {
@@ -206,10 +261,92 @@ export function describeListing(item) {
   return { label: title, value: money(item.price), detail: `商品 ${item.consignment_id}` };
 }
 
-export async function marketSearch(sect, budget, shape) {
-  const items = await searchListings(sect, budget, shape);
-  return items.length
-    ? rowsReply("万宝楼在售", `${[sect, shape].filter(Boolean).join(" · ")} · ¥${number.format(budget)}以内`,
-      ["角色 / 商品编号", "在售价"], items.map(describeListing), "JX3QAQ · 公开在售采样，以万宝楼实际状态为准")
-    : "这个门派和预算下暂时没有匹配的在售样本。";
+async function marketLookOptions(word) {
+  const key = appearanceKey(word);
+  if (!key) return [];
+  const response = await fetchJson(endpoint(marketOrigin, "/api/roles/appearance-options", { keyword: word, limit: 25 }));
+  if (!Array.isArray(response?.items)) throw new Error("invalid appearance options");
+  const entries = response.items.filter((entry) => typeof entry.name === "string" && entry.name && !entry.name.includes(","));
+  const title = entries.find(({ name }) => appearanceKey(name) === key);
+  if (title) return [title];
+  const exact = entries.filter(({ name, abbr }) => appearanceTerms(name, [abbr]).includes(key));
+  if (exact.length) return exact;
+  return entries.filter(({ name, abbr }) => [name, abbr].some((value) => typeof value === "string" && appearanceKey(value).includes(key)));
+}
+
+async function officialListing(id) {
+  const response = await fetchJson(endpoint(officialMarketOrigin, "/api/buyer/goods/list", {
+    goods_type: 2, consignment_id: id, page: 1, size: 5,
+  }), {}, { timeout: 1800, retryTimeout: 1700 });
+  if (response.code !== 1) return undefined;
+  return response.data?.list?.find((item) => String(item.consignment_id) === String(id));
+}
+
+function marketRoleRow({ item, matched }, official, summary, labels) {
+  const { label, value, detail } = describeListing(item);
+  const attrs = official?.attrs;
+  const count = Number(item.details_count);
+  const stat = (name, amount) => Number(amount) > 0 ? `${name} ${number.format(Number(amount))}` : "";
+  const info = [stat("资历", attrs?.role_experience_point) || "资历未提供", stat("装分", attrs?.role_equipment_point ?? item.equipment_point),
+    stat("等级", attrs?.role_level), item.camp, stat("收录外观", count)].filter(Boolean).join(" · ");
+  const selected = new Set(matched);
+  const found = matched.map((name) => {
+    const short = labels.get(name);
+    return short && short !== name ? `${short}（${name}）` : name;
+  });
+  const highlights = (Array.isArray(summary?.appearances) ? summary.appearances : [])
+    .filter((look) => look?.name && !selected.has(look.name)).slice(0, 6).map((look) => look.display_name || look.name);
+  const collection = [stat("发型", attrs?.role_hair_count), stat("成衣", attrs?.role_garment_count),
+    stat("披风", attrs?.role_cloak_count)].filter(Boolean).join(" · ");
+  const crawled = Number(item.crawled_ts);
+  const sample = Number.isFinite(crawled) && crawled > 0 && crawled < 1e11 ? `采样 ${dateLabel(crawled)}` : "";
+  return { label, value, detail: [detail, sample].filter(Boolean).join(" · "), info, found, highlights, collection };
+}
+
+export async function marketSearch({ sect, budget, shape, looks }) {
+  const groups = await Promise.all(looks.map(marketLookOptions));
+  const missing = groups.findIndex((entries) => !entries.length);
+  if (missing >= 0) {
+    const input = looks[missing];
+    const hints = await suggestAppearanceNames(input);
+    return `没识别到外观「${input}」。${hints.length ? `你可能想查 ${hints.join("、")}。` : "试试游戏内全名或常用简称。"}\n示例 万宝楼 纯阳 成男 五红 80000`;
+  }
+  if (groups.reduce((count, options) => count * options.length, 1) > 24) {
+    const ambiguous = groups.reduce((largest, group) => group.length > largest.length ? group : largest, []);
+    return `外观范围太宽，请指定款式，例如 ${ambiguous.slice(0, 4).map(({ name }) => name).join("、")}。`;
+  }
+  const combinations = groups.reduce((lists, options) => lists.flatMap((list) => options.map(({ name }) => [...list, name])), [[]]);
+  const labels = new Map(groups.flat().map(({ name, abbr }) => [name, abbr]));
+  const byId = new Map();
+  for (let offset = 0; offset < combinations.length; offset += 4) {
+    await Promise.all(combinations.slice(offset, offset + 4).map(async (apps) => {
+      const rows = await marketPage({ sect, budget, shape, apps: [...new Set(apps)], sort: "price_asc" }, 10);
+      for (const item of rows) {
+        const id = String(item.consignment_id);
+        const existing = byId.get(id);
+        if (existing) existing.matched = [...new Set([...existing.matched, ...apps])];
+        else byId.set(id, { item, matched: apps });
+      }
+    }));
+  }
+  const filters = [sect, shape, ...looks, budget && `≤ ¥${number.format(budget)}`].filter(Boolean);
+  const title = filters.join(" · ") || "国服角色";
+  const selected = [...byId.values()].sort((a, b) => a.item.price - b.item.price || String(a.item.consignment_id).localeCompare(String(b.item.consignment_id))).slice(0, 5);
+  if (!selected.length) return `暂未找到符合「${title}」的在售样本。外观条件需要同时满足，可去掉一项或提高预算再查。`;
+  const ids = selected.map(({ item }) => String(item.consignment_id));
+  const [official, summaries] = await Promise.all([
+    Promise.all(ids.map((id) => officialListing(id).catch(() => undefined))),
+    fetchJson(endpoint(marketOrigin, "/api/roles/appearance-summaries"), {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids }),
+    }).catch(() => ({})),
+  ]);
+  const rows = selected.map((entry, index) => marketRoleRow(entry, official[index], summaries?.[ids[index]], labels));
+  const source = "JX3QAQ 在售采样 · 资历来自万宝楼 · 以商品实时状态为准";
+  const text = [`【万宝楼在售】${title}`, ...rows.map((row) => [
+    `${row.label} · ${row.value}`, row.info,
+    row.found.length && `筛中 ${row.found.join("、")}`,
+    row.highlights.length ? `外观 ${row.highlights.join("、")}` : row.collection && `外观收集 ${row.collection}`,
+    row.detail,
+  ].filter(Boolean).join("\n")), source].join("\n\n");
+  return { text, card: { type: "万宝楼在售", title, filters, rows, source } };
 }

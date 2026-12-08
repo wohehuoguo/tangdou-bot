@@ -1,0 +1,106 @@
+import { strict as assert } from "node:assert";
+import { test } from "node:test";
+import { parseCommand, parseMessageCommand, replyFor, resolveSelection } from "./commands.mjs";
+import { renderCard } from "./cards.mjs";
+
+test("craft commands price NPC materials and expected outputs, rank by energy, and filter current enchants", async (t) => {
+  const sampled = Math.floor(Date.now() / 1000) - 60;
+  const base = { CreateItemType1: 5, CreateItemMin1: 1, CreateItemMax1: 1, CreateItemProbability1: 1_048_576,
+    RequireItemType1: 5, RequireItemIndex1: 201, RequireItemCount1: 2, CostVigor: 20, Exp: 40, nLevel: 5, nDlc: 9 };
+  const cookie = { ...base, ID: 11, Name: "测试馅料", CreateItemIndex1: 101, CreateItemMin1: 2, CreateItemMax1: 3 };
+  const potion = { ...base, ID: 12, Name: "测试药剂", CreateItemIndex1: 102, CostVigor: 10,
+    CreateItemProbability1: 524_288, CreateItemType2: 5, CreateItemIndex2: 103, CreateItemMin2: 2,
+    CreateItemMax2: 2, CreateItemProbability2: 524_288 };
+  const incomplete = { ...base, ID: 13, Name: "缺货药剂", CreateItemIndex1: 104, RequireItemIndex1: 202 };
+  const earlier = { ...base, ID: 14, Name: "风语·旧赛季头饰", CreateItemIndex1: 105, nDlc: 8 };
+  const head = { ...base, ID: 15, Name: "今季头饰", CreateItemIndex1: 106, nDlc: 9, CostVigor: 80 };
+  const arm = { ...base, ID: 16, Name: "今季缝纫护腕", CreateItemIndex1: 107, nDlc: 9, CostVigor: 80 };
+  const common = { ...base, ID: 17, Name: "无赛季烹饪", CreateItemIndex1: 108, nDlc: undefined };
+  const oldFurniture = { ...base, ID: 18, Name: "旧赛季家具", CreateItemIndex1: 109, nDlc: 8 };
+  const catalog = { Cooking: [cookie, common], Medicine: [potion, incomplete], Founding: [earlier, head], Tailoring: [arm], Furniture: [oldFurniture] };
+  const itemInfo = [
+    ...Object.values(catalog).flat().map((recipe) => ({ id: "5_" + recipe.CreateItemIndex1, Name: recipe.Name })),
+    { id: "5_103", Name: "替代产出" }, { id: "5_201", Name: "可商店购买的原料" }, { id: "5_202", Name: "缺报价原料" },
+  ];
+  for (const item of itemInfo) {
+    if (item.id === "5_106") Object.assign(item, { TypeLabel: "帽子", Desc: '<Text>text="使用：<ENCHANT 991>"</text>' });
+    if (item.id === "5_107") Object.assign(item, { TypeLabel: "护腕", Desc: '<Text>text="使用：<ENCHANT 992>"</text>' });
+    if (item.id === "5_105") Object.assign(item, { TypeLabel: "帽子", Desc: '<Text>text="使用：<ENCHANT 990>"</text>' });
+  }
+  const prices = { "5_101": 640_000, "5_102": 1_000_000, "5_103": 500_000, "5_104": 10_000_000,
+    "5_105": 9_000_000, "5_106": 420_000, "5_107": 390_000, "5_108": 9_000_000, "5_109": 9_000_000,
+    "5_201": 120_000, "5_202": 10_000 };
+  const names = Object.keys(catalog);
+  const table = (data) => {
+    const rows = [{ ID: 0, Name: "未知" }, ...data];
+    const fields = [...new Set(rows.flatMap(Object.keys))];
+    return [fields.join("\t"), ...rows.map((row) => fields.map((field) => row[field] ?? "").join("\t"))].join("\n");
+  };
+  // The production mirror uses GB18030. Only IDs and numeric fields need to match the index.
+  const asciiTable = (rows) => table(rows.map((row) => ({ ...row, Name: "Recipe " + row.ID }))).replaceAll("未知", "Unknown");
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const { pathname, searchParams } = new URL(input);
+    if (pathname === "/api/platform/setting/gateways") return Response.json({
+      code: 1, data: { list: [{ zone_id: "one", servers: [{ server_name: "梦江南", server_id: "gate0502" }] }] },
+    });
+    if (pathname === "/manufactures") {
+      const type = names.find((name) => name.toLowerCase() === searchParams.get("type"));
+      return Response.json(catalog[type]);
+    }
+    if (pathname.endsWith(".tab")) {
+      const type = pathname.match(/\/(Cooking|Medicine|Founding|Tailoring|Furniture)(?:Display)?\.tab$/u)[1];
+      return new Response(asciiTable(catalog[type]));
+    }
+    if (pathname.startsWith("/manufacture/")) return Response.json(Object.values(catalog).flat().find((row) => row.ID === Number(pathname.split("/").at(-1))));
+    if (pathname.startsWith("/item_merged/id/")) {
+      const ids = decodeURIComponent(pathname.split("/").at(-1)).split(",");
+      return Response.json({ list: itemInfo.filter(({ id }) => ids.includes(id)) });
+    }
+    if (pathname === "/craft/price") return Response.json([
+      { ItemIndex: 201, Price: 1, CoinAmount1: 3, IsValid: true, CountLimit: -1 },
+      { ItemIndex: 201, Price: 50_000, IsValid: true, CountLimit: -1 },
+    ]);
+    if (pathname.startsWith("/resource/std/enchant.")) {
+      assert.doesNotMatch(pathname, /990/);
+      return Response.json([{ ID: 991, AttriName: "根骨提高72", Attribute1ID: "atSpiritBase" },
+        { ID: 992, AttriName: "根骨提高36", Attribute1ID: "atSpiritBase" }]);
+    }
+    assert.equal(pathname, "/api/auction/");
+    const { server, item_ids } = JSON.parse(init.body);
+    assert.equal(server, "梦江南");
+    return Response.json((item_ids ?? []).filter((id) => id in prices).map((id) => ({
+      item_id: id, server, price: prices[id], timestamp: sampled - (id === "5_202" ? 3 * 86400 : 0),
+    })));
+  });
+  const run = (command) => replyFor(parseCommand(command));
+  const cost = await run("成本 双梦 测试馅料");
+  assert.match(cost.text, /材料成本 10金/);
+  assert.match(cost.text, /一轮预估利润 · 税前 \+150金/);
+  assert.match(cost.text, /每点精力收益 7\.5 金/);
+  assert.match(cost.text, /可商店购买的原料 · 10金 · 2 个 · 单价 5金 · NPC 金币价/);
+  assert.match(cost.text, /预计 2\.5 个/);
+  assert.match((await run("成本 双梦 缺货药剂")).text, /缺报价原料 · 缺报价.*近 48 小时无报价样本/);
+  const rank = await run("成本排行 双梦");
+  assert.match(rank.text, /当季配方版本 9/);
+  assert.doesNotMatch(rank.text, /风语|无赛季烹饪|旧赛季家具/);
+  assert.match(rank.text, /缺报价 1 条/);
+  assert.match(rank.text, /1\. 测试药剂 · \+9 金／精力/);
+  assert.match(rank.text, /最早采样/);
+  const selected = resolveSelection({ selection: 1 }, { items: rank.selections, expires: Date.now() + 10_000 });
+  const drill = await replyFor(selected);
+  assert.match(drill.text, /替代产出 · 50金 · 预计 1 个/);
+  const cooking = await run("成本排行 双梦 烹饪");
+  assert.equal(cooking.card.title, "烹饪");
+  assert.deepEqual(cooking.card.sections[0].rows.map(({ label }) => label), [cookie.Name]);
+  assert.match((await run("成本排行 双梦 梓匠")).text, /暂未收录当季配方/);
+  assert.equal((await run("成本 双梦 风语·旧赛季头饰")).card.title, earlier.Name);
+  const enchant = await run("交易行附魔 双梦 根骨");
+  assert.deepEqual(enchant.card.sections[0].rows.map((row) => row.label), [head.Name, arm.Name]);
+  assert.match(enchant.text, /今季头饰.*根骨提高72.*采样/);
+  assert.deepEqual((await run("交易行附魔 双梦 帽子 根骨")).card.sections[0].rows.map((row) => row.label), [head.Name]);
+  const corrected = parseMessageCommand({ kind: "group", content: "交易行付魔 双梦 帽子" }, "test");
+  assert.match((await replyFor(corrected)).text, /请发「交易行附魔 双梦 帽子」/);
+  for (const reply of [cost, rank, enchant]) {
+    assert.equal((await renderCard(reply.card)).readUInt32BE(0), 0x89504e47);
+  }
+});

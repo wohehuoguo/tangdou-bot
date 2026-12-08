@@ -1,9 +1,13 @@
 import { credential, roleProviderHint } from "./config.mjs";
 import { calendarDay } from "./state.mjs";
-import { appearanceKey, appearanceTerms, rankAppearances } from "./appearance-search.mjs";
+import { appearanceKey, appearanceTerms, editDistance, rankAppearances } from "./appearance-search.mjs";
+import { professionFor } from "./professions.mjs";
+import { matchesStoneEquipment, parseStoneEquipmentQuery } from "./stone-search.mjs";
 
 const catalogUrl = "https://cms.jx3box.com/api/cms/pvx/item/group?client=std";
 const auctionUrl = "https://next2.jx3box.com/api/auction/";
+const itemUrl = "https://node.jx3box.com/item_merged/";
+const stoneRaid = "普通洛阳之战";
 const serverStatusUrl = "https://spider2.jx3box.com/api/spider/server/server_state";
 const appearanceUrl = "https://www.jx3api.com/trade/records";
 const publicAppearanceSite = "https://jx3qaq.cn";
@@ -58,7 +62,7 @@ export function coinLabel(amount) {
   return [gold && `${numberFormat.format(gold)}金`, silver && `${silver}银`, (copper % 100) && `${copper % 100}铜`].filter(Boolean).join("");
 }
 
-function compactCoin(amount) {
+export function compactCoin(amount) {
   return Number(amount) >= 100_000_000
     ? `${largePriceFormat.format(amount / 100_000_000)} 万金` : coinLabel(amount);
 }
@@ -76,7 +80,7 @@ export function dayTimestamp(day) {
   return Number.isFinite(time) && calendarDay(time) === day ? time / 1000 : 0;
 }
 
-function cachedHistory(key, ttl, read) {
+export function cachedHistory(key, ttl, read) {
   const previous = historyRequests.get(key);
   if (previous?.expires > Date.now()) return previous.result;
   const result = read().catch((error) => {
@@ -187,7 +191,7 @@ async function findItems(keyword, { searchAll = false } = {}) {
   const ranked = matchItems(catalog, keyword);
   if (!searchAll && ranked[0]?.rank === 0) return ranked;
   try {
-    const response = await fetchJson(`https://node.jx3box.com/item_merged/name/${encodeURIComponent(keyword)}?client=std&per=50`);
+    const response = await fetchJson(`${itemUrl}name/${encodeURIComponent(keyword)}?client=std&per=50`);
     const items = Array.isArray(response?.list) ? response.list : response?.data?.list;
     if (searchAll && !Array.isArray(items)) throw new Error("invalid item search results");
     for (const item of items ?? []) {
@@ -206,6 +210,17 @@ function tooltipText(value) {
   if (typeof value !== "string") return "";
   const segments = Array.from(value.matchAll(/text="([^"]+)"/g), (part) => part[1]);
   return (segments.length ? segments.join("\n") : value).replace(/\\+n/g, "\n").trim();
+}
+
+function itemLinks(description) {
+  if (typeof description !== "string") return [];
+  return [...description.matchAll(/<Text\b[^<]*<\/Text\s*>/gi)].flatMap(([tag]) => {
+    if (!/\bname="iteminfolink"/.test(tag)) return [];
+    const name = tag.match(/\btext="\[([^"\]]+)\]"/)?.[1];
+    const table = tag.match(/\bdwTabType\s*=\s*(\d+)\b/)?.[1];
+    const index = tag.match(/\bdwIndex\s*=\s*(\d+)\b/)?.[1];
+    return name && table && index ? [{ name, id: `${table}_${index}` }] : [];
+  });
 }
 
 function equipmentInfo(item) {
@@ -233,29 +248,112 @@ function equipmentInfo(item) {
   return { level: level > 0 ? level : undefined, stats, effects, summary };
 }
 
-async function getItems(ids) {
+function itemInfo(item) {
+  return {
+    id: String(item.id),
+    name: item.Name,
+    icon: item.IconID,
+    quality: item.Quality,
+    category: item.TypeLabel,
+    school: item.BelongSchool,
+    recommendation: item.Recommend,
+    recommendedKungfu: Array.isArray(item.RecommendXfs) ? item.RecommendXfs.map(Number) : [],
+    durability: Number(item.MaxDurability) > 0 ? Number(item.MaxDurability) : undefined,
+    description: tooltipText(item.Desc),
+    links: itemLinks(item.Desc),
+    exchange: !item.IsEquip && /换取如下装备/.test(item.Desc || ""),
+    equipment: equipmentInfo(item),
+  };
+}
+
+export async function getItems(ids) {
   const missing = ids.filter((id) => !(itemMetadata.get(id)?.expires > Date.now()));
   if (missing.length) {
-    const url = `https://node.jx3box.com/item_merged/id/${missing.map(encodeURIComponent).join(",")}?client=std&per=20`;
-    const response = await fetchJson(url);
-    const items = response?.list ?? response?.data?.list;
-    for (const item of items ?? []) {
-      const id = String(item.id);
-      itemMetadata.set(id, {
-        id,
-        name: item.Name,
-        icon: item.IconID,
-        quality: item.Quality,
-        category: item.TypeLabel,
-        durability: Number(item.MaxDurability) > 0 ? Number(item.MaxDurability) : undefined,
-        description: tooltipText(item.Desc),
-        equipment: equipmentInfo(item),
-        expires: Date.now() + 6 * 60 * minute,
-      });
+    const batches = [];
+    for (let offset = 0; offset < missing.length; offset += 20) batches.push(missing.slice(offset, offset + 20));
+    const items = (await Promise.all(batches.map(async (batch) => {
+      const response = await fetchJson(`${itemUrl}id/${batch.map(encodeURIComponent).join(",")}?client=std&per=20`);
+      return response?.list ?? response?.data?.list ?? [];
+    }))).flat();
+    for (const item of items) {
+      const detail = itemInfo(item);
+      itemMetadata.set(detail.id, { ...detail, expires: Date.now() + 6 * 60 * minute });
     }
     while (itemMetadata.size > 512) itemMetadata.delete(itemMetadata.keys().next().value);
   }
   return new Map(ids.flatMap((id) => itemMetadata.has(id) ? [[id, itemMetadata.get(id)]] : []));
+}
+
+function stoneCatalog() {
+  return cachedHistory("auction-stones", 30 * minute, async () => {
+    const getPage = async (page) => {
+      const response = await fetchJson(`${itemUrl}name/${encodeURIComponent(stoneRaid)}?client=std&per=50&page=${page}`);
+      if (!Array.isArray(response.list)) throw new Error("invalid stone catalog");
+      return response;
+    };
+    const first = await getPage(1);
+    const otherPages = Array.from({ length: Math.max(0, Math.min(Number(first.pages) || 1, 20) - 1) }, (_, i) => i + 2);
+    const rows = [first, ...await Promise.all(otherPages.map(getPage))].flatMap(({ list }) => list);
+    const stones = rows.filter((item) => /^\d+_\d+$/.test(item.id) && item.TypeLabel === "瑰石" && item.Name?.startsWith(`${stoneRaid}·`))
+      .map((item) => [item.id, itemInfo(item)]);
+    return [...new Map(stones).values()];
+  });
+}
+
+const stoneKey = (name) => normalizedName(name).replace(/[·•・]/g, "");
+
+function stoneEquipmentCatalog(stones) {
+  return cachedHistory("auction-stone-equipment", 30 * minute, async () => {
+    const links = [...new Map(stones.flatMap((stone) => stone.links.map((link) => [link.id, link]))).values()];
+    const drops = await stoneDrops(links, { strict: true });
+    const byId = new Map(drops.map((drop) => [drop.id, drop]));
+    return new Map(stones.map((stone) => [stone.id, stone.links.map(({ id }) => byId.get(id))]));
+  });
+}
+
+async function findStones(query) {
+  const stones = await stoneCatalog();
+  const key = stoneKey(query).replace(/^25人(?=普通洛阳之战)/, "").replace(/瑰石$/, "");
+  const exact = stones.filter(({ name, links }) => stoneKey(name) === key || links.some((link) => stoneKey(link.name) === key));
+  if (exact.length) return exact;
+  const school = professionFor(key.match(/^(.+?)(?:兑换牌|牌子)$/)?.[1])?.school;
+  if (school) {
+    return stones.filter(({ links }) => links.some(({ id, name }) => id.startsWith("5_")
+      && professionFor(name.split("·").at(-1))?.school === school));
+  }
+  const terms = parseStoneEquipmentQuery(key);
+  if (!terms) return stones.filter(({ name, links }) => stoneKey(name).includes(key)
+    || links.some((link) => stoneKey(link.name).includes(key)));
+  const equipment = await stoneEquipmentCatalog(stones);
+  return stones.flatMap((stone) => {
+    const drops = equipment.get(stone.id) ?? [];
+    const matched = drops.flatMap((drop) => [drop, ...drop.options])
+      .filter((drop) => matchesStoneEquipment(drop, terms)).map(({ id }) => id);
+    return matched.length ? [{ ...stone, drops: markStoneDrops(drops, matched) }] : [];
+  });
+}
+
+async function stoneDrops(links, { strict = false } = {}) {
+  function getDetails(entries) {
+    const result = getItems([...new Set(entries.map(({ id }) => id))]);
+    return strict ? result : result.catch(() => new Map());
+  }
+  const details = await getDetails(links);
+  const exchanges = await getDetails(links.flatMap(({ id }) => details.get(id)?.exchange ? details.get(id).links : []));
+  return links.map((link) => {
+    const item = details.get(link.id);
+    const options = item?.exchange ? item.links.map((entry) => ({ ...entry, ...exchanges.get(entry.id) })) : [];
+    return { ...link, ...item, options };
+  });
+}
+
+function markStoneDrops(drops, matches) {
+  if (!matches?.length) return drops;
+  return drops.map((drop) => ({
+    ...drop,
+    matched: matches.includes(drop.id),
+    options: drop.options?.map((entry) => ({ ...entry, matched: matches.includes(entry.id) })),
+  }));
 }
 
 function getAuctionPrices(query) {
@@ -338,77 +436,134 @@ export async function listingSnapshot(server, id) {
 
 const newerListing = (snapshot, timestamp) => snapshot && snapshot.time >= (Number(timestamp) || 0);
 
+function dropSummary({ name, equipment, options = [] }) {
+  const label = [name, equipment?.level && `${equipment.level}品`, equipment?.summary].filter(Boolean).join(" ");
+  return [label, ...options.map(dropSummary)].join(" / ");
+}
+
 export async function auction(server, item, page = 1, includeTrend = true) {
   if (!(await getMainlandServers()).has(server)) return `未找到国服区服「${server}」。`;
   const candidates = await findItems(item);
+  if (candidates.length) return auctionResults(server, item, page, includeTrend, candidates);
+  const query = normalizedName(item);
+  const suggestions = new Set();
+  if (query.length >= 3 && query.length <= 30) {
+    for (const { name } of itemCatalog?.values() ?? []) {
+      const possible = normalizedName(name);
+      if (possible.startsWith(query.slice(0, 2)) && Math.abs(possible.length - query.length) <= 1
+        && editDistance(possible, query) === 1) suggestions.add(name);
+      if (suggestions.size === 3) break;
+    }
+  }
+  const [first] = suggestions;
+  return first ? `没找到「${item}」。近似物品 ${[...suggestions].join("、")}。\n可发「交易行 ${server} ${first}」。`
+    : `没找到「${item}」，可以试试游戏里的完整道具名。`;
+}
+
+export async function auctionStones(server, query = "瑰石", page = 1) {
+  if (!(await getMainlandServers()).has(server)) return `未找到国服区服「${server}」。`;
+  const candidates = await findStones(query);
+  if (!candidates.length) return `${stoneRaid}未找到符合「${query}」的瑰石。可查首领、掉落名，或组合心法、属性和部位，例如 莫问会无琴。`;
+  return auctionResults(server, query, page, true, candidates, true);
+}
+
+async function auctionResults(server, item, page, includeTrend, candidates, stones = false) {
   if (!candidates.length) return `没找到「${item}」，可以试试游戏里的完整道具名。`;
   const ids = candidates.map(({ id }) => id);
-  const byItem = await auctionHourlyQuotes(server, ids);
+  const byItem = stones
+    ? await cachedHistory(`auction-stones\n${server}\n${ids.join(",")}`, minute, () => auctionHourlyQuotes(server, ids)).catch(() => new Map())
+    : await auctionHourlyQuotes(server, ids);
   const rows = candidates.flatMap(({ id, name, icon, quality }) => {
     const price = byItem.get(id);
-    if (!price || Number(price.price) <= 0) return [];
+    if (!price && !stones) return [];
     return [{
       id,
       label: name,
-      value: compactCoin(price.price),
-      timestamp: Number(price.timestamp),
-      sample: price.sample,
+      value: price ? compactCoin(price.price) : "暂无报价样本",
+      timestamp: price?.timestamp ?? 0,
+      sample: price?.sample,
       icon,
       quality,
     }];
   });
-  const match = rows.length === 1 ? rows[0] : undefined;
+  if (stones) rows.sort((a, b) => b.timestamp - a.timestamp);
+  const match = rows.length === 1 && rows[0].timestamp ? rows[0] : undefined;
   const singleId = match?.id ?? (!rows.length && candidates.length === 1 ? candidates[0].id : undefined);
-  if (includeTrend && page === 1 && singleId) {
-    const detail = await auctionDetail(server, singleId, match);
+  const detailId = stones && rows.length === 1 ? rows[0].id : singleId;
+  const pageContext = stones ? { command: "交易行瑰石", server, name: item, page } : { server, name: item, page };
+  const catalogById = stones ? new Map(candidates.map((candidate) => [candidate.id, candidate])) : null;
+  const selectionFor = (id) => stones ? { server, name: id, stone: catalogById.get(id) } : { server, name: id };
+  if (includeTrend && page === 1 && detailId) {
+    const detail = await auctionDetail(server, detailId, match, catalogById?.get(detailId));
     if (typeof detail === "string") return detail;
-    return { ...detail, selections: [{ server, name: singleId }], pageContext: { server, name: item, page, pages: 1 } };
+    return { ...detail, selections: [selectionFor(detailId)], pageContext: { ...pageContext, pages: 1 } };
   }
   if (!rows.length) return `${server} 暂无「${item}」的交易行行情。请核对区服全名或稍后再查。`;
 
   const pages = Math.ceil(rows.length / auctionPageSize);
   if (page < 1 || page > pages) return `「${item}」共有 ${pages} 页，请使用 1–${pages} 页。`;
-  const pageContext = { server, name: item, page, pages };
   const slice = rows.slice((page - 1) * auctionPageSize, page * auctionPageSize);
-  const [items, histories, snapshots] = await Promise.all([
-    getItems(slice.map((row) => row.id)).catch(() => new Map()),
+  const pageStones = slice.map(({ id }) => catalogById?.get(id));
+  const pageLinks = pageStones.map((stone) => stone && !stone.drops ? stone.links : []);
+  const uniqueLinks = [...new Map(pageLinks.flat().map((link) => [link.id, link])).values()];
+  const [items, histories, snapshots, listedDrops] = await Promise.all([
+    stones ? new Map() : getItems(slice.map((row) => row.id)).catch(() => new Map()),
     includeTrend ? Promise.all(slice.map((row) => auctionDaily(server, row.id).catch(() => []))) : [],
     includeTrend ? Promise.all(slice.map((row) => listingSnapshot(server, row.id))) : [],
+    uniqueLinks.length ? stoneDrops(uniqueLinks) : [],
   ]);
+  const dropsById = new Map(listedDrops.map((drop) => [drop.id, drop]));
   const names = new Map();
   for (const row of rows) names.set(row.label, (names.get(row.label) ?? 0) + 1);
-  const numbered = slice.map((row, index) => {
+  const visible = slice.map((row, index) => {
     const trend = tradeChartPoints(recentAuctionPoints(histories[index] ?? [], 7));
     const metadata = items.get(row.id);
     const snapshot = snapshots[index];
     const useListing = newerListing(snapshot, row.timestamp);
     const time = useListing ? snapshot.time : row.timestamp;
-    const sampleLabel = useListing ? "挂单样本最低" : "小时采样";
-    const quoteTime = dateLabel(time);
-    const variant = metadata?.equipment?.summary || (names.get(row.label) > 1 ? `#${row.id}` : "");
+    const sampleLabel = useListing ? "挂单样本最低" : row.timestamp ? "小时采样" : "";
+    const quoteTime = time ? dateLabel(time) : "";
+    const drops = pageStones[index]?.drops ?? pageLinks[index].map((link) => dropsById.get(link.id) ?? link);
+    const tokens = drops.filter((drop) => drop.options?.length).map(({ name }) => name);
+    const variant = stones ? (tokens.length ? `兑换牌 · ${tokens.join("、")}` : "")
+      : metadata?.equipment?.summary || (names.get(row.label) > 1 ? `#${row.id}` : "");
     return {
-      ...row, number: index + 1, icon: metadata?.icon ?? row.icon, quality: metadata?.quality ?? row.quality,
+      ...row, icon: metadata?.icon ?? row.icon, quality: metadata?.quality ?? row.quality,
       value: useListing ? compactCoin(snapshot.price) : row.value,
-      detail: `${sampleLabel} · ${quoteTime}`,
+      detail: [sampleLabel, quoteTime].filter(Boolean).join(" · "),
       equipment: metadata?.equipment, variant, sampleLabel, quoteTime, trend, trendSummary: priceChange(trend),
+      ...(stones ? { timestamp: time, drops } : {}),
     };
   });
+  if (stones) visible.sort((a, b) => b.timestamp - a.timestamp);
+  const numbered = visible.map((row, index) => ({ ...row, number: index + 1 }));
   const source = `剑网3魔盒 · 走势为日采样 · 共 ${rows.length} 条`;
   const heading = `${server} · 第 ${page}/${pages} 页`;
+  const feature = stones ? "交易行瑰石" : "交易行";
   const note = pages > 1 ? "发序号看详情和 30 日走势，发 上一页 / 下一页 翻页。" : "发序号看详情和 30 日走势。";
   return {
-    text: [`【交易行 · ${heading}】`, ...numbered.map((row) => {
-      const equipment = [row.equipment?.level && `${row.equipment.level}品`, row.equipment?.effects.length && "特效", row.variant].filter(Boolean);
-      return `${row.number}. ${row.label}${equipment.length ? `（${equipment.join(" · ")}）` : ""} ${row.value}，${row.detail}${row.trendSummary ? ` · 近7日 ${row.trendSummary}` : ""}`;
+    text: [`【${feature} · ${heading}】`, ...numbered.map((row) => {
+      const equipment = stones ? row.drops.map(dropSummary).join("；")
+        : [row.equipment?.level && `${row.equipment.level}品`, row.equipment?.effects.length && "特效", row.variant].filter(Boolean).join(" · ");
+      return `${row.number}. ${row.label}${equipment ? `（${equipment}）` : ""} ${row.value}${row.detail ? `，${row.detail}` : ""}${row.trendSummary ? ` · 近7日 ${row.trendSummary}` : ""}`;
     }),
       note, `来源 ${source}`].join("\n"),
-    card: { type: "交易行", title: item, subtitle: heading, columns: ["物品与属性", "报价 / 采样时间"], rows: numbered, note, source },
-    selections: numbered.map((row) => ({ server, name: row.id })),
-    pageContext,
+    card: { type: "交易行", heading: feature, title: item, subtitle: heading, columns: [stones ? "瑰石与掉落" : "物品与属性", "报价 / 采样时间"], rows: numbered, note, source },
+    selections: numbered.map(({ id }) => selectionFor(id)),
+    pageContext: { ...pageContext, pages },
   };
 }
 
-export async function auctionDetail(server, query, match) {
+function dropText({ name, equipment, recommendation, options = [], matched }) {
+  const stats = equipment?.stats.map(({ label, value }) => [label, value].filter(Boolean).join(" ")).join(" · ");
+  return [
+    [name, equipment?.level && `${equipment.level} 品`, options.length && "兑换牌", recommendation, matched && "符合筛选"].filter(Boolean).join(" · "),
+    stats, ...(equipment?.effects ?? []).map((effect) => `特效 · ${effect}`),
+    ...options.flatMap((entry) => dropText(entry).map((line) => `  ${line}`)),
+  ].filter(Boolean);
+}
+
+export async function auctionDetail(server, query, match, stone) {
   const mainland = await getMainlandServers();
   if (!mainland.has(server)) return `未找到国服区服「${server}」。`;
   const idMatch = query.match(/^(?:id_)?(\d+_\d+)$/);
@@ -418,12 +573,14 @@ export async function auctionDetail(server, query, match) {
   if (!id) return summary;
 
   const [itemResult, dailyResult, hourlyResult, snapshotResult] = await Promise.allSettled([
-    getItems([id]),
+    stone ?? getItems([id]).then((items) => items.get(id)),
     auctionDaily(server, id),
     getAuctionPrices({ item_id: id, aggregate_type: "hourly" }),
     listingSnapshot(server, id),
   ]);
-  const item = itemResult.value?.get(id);
+  const item = itemResult.value;
+  const isStone = item?.category === "瑰石";
+  const drops = item?.drops ?? (isStone && item.links.length ? await stoneDrops(item.links) : []);
   const daily = recentAuctionPoints(dailyResult.value ?? [], 30);
   const snapshot = snapshotResult.value;
   const hourly = Array.isArray(hourlyResult.value) ? hourlyResult.value : [];
@@ -433,7 +590,7 @@ export async function auctionDetail(server, query, match) {
     const result = await getAuctionPrices({ item_ids: [id], server, aggregate_type: "hourly" }).catch(() => []);
     if (Array.isArray(result)) current = latestAuctionQuotes(result, "server", new Set([server])).get(server);
   }
-  if (!current && !first && !snapshot && !daily.length) return `${server} 暂无「${item?.name ?? query}」的交易行行情。`;
+  if (!current && !first && !snapshot && !daily.length && !isStone) return `${server} 暂无「${item?.name ?? query}」的交易行行情。`;
 
   const title = item?.name ?? first?.label ?? id;
   const equipment = item?.equipment ?? first?.equipment;
@@ -449,6 +606,8 @@ export async function auctionDetail(server, query, match) {
     hero = { label: "本服最近小时采样价", value: useFirst ? first.value : compactCoin(current.price), detail: `采样时间 ${dateLabel(hourlyTime)}` };
   } else if (lastDay) {
     hero = { label: "本服最近日采样价", value: compactCoin(lastDay.price), detail: `采样日期 ${lastDay.day}` };
+  } else if (isStone) {
+    hero = { label: "本服采样", value: "暂无报价样本" };
   }
   const stats = [];
   const sample = useFirst ? first.sample : current?.sample;
@@ -483,6 +642,7 @@ export async function auctionDetail(server, query, match) {
       equipment?.level && `装备品级 ${equipment.level}品`,
       ...(equipment?.stats ?? []).map(({ label, value }) => [label, value].filter(Boolean).join(" ")),
       ...(equipment?.effects ?? []).map((effect) => `特效 · ${effect}`),
+      ...(drops.length ? ["额外掉落", ...drops.flatMap(dropText)] : []),
       ...rows.map(({ label, value, detail }) => `${label} ${value} · ${detail}（小时采样）`),
       chart.length > 1
         ? `近30天本服日采样 · ${compactCoin(daily[0].price)} → ${compactCoin(daily.at(-1).price)} · ${priceChange(chart)}`
@@ -493,7 +653,7 @@ export async function auctionDetail(server, query, match) {
       type: "交易行详情", title, subtitle, hero, stats, chart,
       chartTitle: "近 30 天 · 本服日采样价", chartSummary: priceChange(chart), chartUnit: useTenThousands ? "万金" : "金",
       icon: item?.icon ?? first?.icon, quality: item?.quality ?? first?.quality,
-      description: item?.description, comparison: rows, source, equipment,
+      description: drops.length ? item.description.split("\n").find(Boolean) : item?.description, comparison: rows, source, equipment, drops,
       tags: [server, item?.category, equipment?.level && `${equipment.level}品`, qualityLabels[item?.quality ?? first?.quality], `#${id}`].filter(Boolean),
       attributes: item?.durability ? [{ label: "最大耐久", value: String(item.durability) }] : [],
       note: [
@@ -663,6 +823,11 @@ async function getAppearanceIndex() {
   });
   appearanceIndex = { entries: promise, expires: Date.now() + 30 * minute };
   return promise;
+}
+
+export async function suggestAppearanceNames(query) {
+  const entries = await getAppearanceIndex().catch(() => []);
+  return rankAppearances(query, entries).filter(({ score }) => score < 60).slice(0, 3).map(({ label, name }) => label || name);
 }
 
 export async function matchAppearanceText(text) {
