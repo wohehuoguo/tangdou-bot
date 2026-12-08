@@ -17,9 +17,16 @@ test("craft commands price NPC materials and expected outputs, rank by energy, a
   const arm = { ...base, ID: 16, Name: "今季缝纫护腕", CreateItemIndex1: 107, nDlc: 9, CostVigor: 80 };
   const common = { ...base, ID: 17, Name: "无赛季烹饪", CreateItemIndex1: 108, nDlc: undefined };
   const oldFurniture = { ...base, ID: 18, Name: "旧赛季家具", CreateItemIndex1: 109, nDlc: 8 };
-  const catalog = { Cooking: [cookie, common], Medicine: [potion, incomplete], Founding: [earlier, head], Tailoring: [arm], Furniture: [oldFurniture] };
+  const raidHat = { ...base, ID: 19, Name: "玄元测试帽", CreateItemType1: 7, CreateItemIndex1: 110, BindResultWithMaterial: 1 };
+  const raidShoes = { ...base, ID: 20, Name: "玄元测试鞋", CreateItemType1: 7, CreateItemIndex1: 111, BindResultWithMaterial: 1 };
+  const plainBelt = { ...base, ID: 21, Name: "普通制造护腰", CreateItemType1: 7, CreateItemIndex1: 112 };
+  const jade = { ...base, ID: 22, Name: "璧·测试", CreateItemIndex1: 113, BindResultWithMaterial: 1 };
+  const catalog = {
+    Cooking: [cookie, common], Medicine: [potion, incomplete],
+    Founding: [earlier, head, raidHat, plainBelt], Tailoring: [arm, raidShoes, jade], Furniture: [oldFurniture],
+  };
   const itemInfo = [
-    ...Object.values(catalog).flat().map((recipe) => ({ id: "5_" + recipe.CreateItemIndex1, Name: recipe.Name })),
+    ...Object.values(catalog).flat().map((recipe) => ({ id: `${recipe.CreateItemType1}_${recipe.CreateItemIndex1}`, Name: recipe.Name })),
     { id: "5_103", Name: "替代产出" }, { id: "5_201", Name: "可商店购买的原料" }, { id: "5_202", Name: "缺报价原料" },
   ];
   for (const item of itemInfo) {
@@ -29,6 +36,7 @@ test("craft commands price NPC materials and expected outputs, rank by energy, a
   }
   const prices = { "5_101": 640_000, "5_102": 1_000_000, "5_103": 500_000, "5_104": 10_000_000,
     "5_105": 9_000_000, "5_106": 420_000, "5_107": 390_000, "5_108": 9_000_000, "5_109": 9_000_000,
+    "7_110": 9_000_000, "7_111": 9_000_000, "7_112": 310_000, "5_113": 270_000,
     "5_201": 120_000, "5_202": 10_000 };
   const names = Object.keys(catalog);
   const table = (data) => {
@@ -107,7 +115,8 @@ test("craft commands price NPC materials and expected outputs, rank by energy, a
   assert.equal(mirrorReads, 2);
   assert.equal(refReads, 1);
   assert.match(rank.text, /当季配方版本 9/);
-  assert.doesNotMatch(rank.text, /风语|无赛季烹饪|旧赛季家具/);
+  assert.doesNotMatch(rank.text, /风语|无赛季烹饪|旧赛季家具|玄元测试帽|玄元测试鞋/);
+  assert.match(rank.text, /已排除切糕装备/);
   assert.match(rank.text, /缺报价 1 条/);
   assert.match(rank.text, /1\. 测试药剂 · \+9 金／精力/);
   assert.match(rank.text, /最早采样/);
@@ -119,6 +128,11 @@ test("craft commands price NPC materials and expected outputs, rank by energy, a
   assert.deepEqual(cooking.card.sections[0].rows.map(({ label }) => label), [cookie.Name]);
   assert.match((await run("成本排行 双梦 梓匠")).text, /暂未收录当季配方/);
   assert.equal((await run("成本 双梦 风语·旧赛季头饰")).card.title, earlier.Name);
+  const founding = await run("成本排行 双梦 铸造");
+  assert.deepEqual(founding.card.sections[0].rows.map(({ label }) => label), [plainBelt.Name, head.Name]);
+  const tailoring = await run("成本排行 双梦 缝纫");
+  assert.deepEqual(tailoring.card.sections[0].rows.map(({ label }) => label), [jade.Name, arm.Name]);
+  assert.equal((await run("成本 双梦 玄元测试帽")).card.title, raidHat.Name);
   const enchant = await run("交易行附魔 双梦 根骨");
   assert.deepEqual(enchant.card.sections[0].rows.map((row) => row.label), [head.Name, arm.Name]);
   assert.match(enchant.text, /今季头饰.*根骨提高72.*采样/);

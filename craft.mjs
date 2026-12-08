@@ -104,7 +104,8 @@ function normalizeRecipe(index, row, season = row.nDlc) {
       expected: ((min + max) / 2) * probability + (previous?.expected ?? 0) });
   }
   return { ...index, energy: Number(row.CostVigor) || 0, stamina: Number(row.CostStamina) || 0,
-    experience: Number(row.Exp) || 0, season: Number(season) || 0, materials, outputs };
+    experience: Number(row.Exp) || 0, season: Number(season) || 0,
+    bindsWithMaterial: Number(row.BindResultWithMaterial) === 1, materials, outputs };
 }
 
 function completeCatalog(type) {
@@ -255,17 +256,26 @@ async function costReply(server, recipe) {
   };
 }
 
+function isRaidCraftedEquipment(recipe) {
+  // 切糕装备跟随秘境材料绑定，产物类型为武器、防具或饰品。
+  return (recipe.type === "founding" || recipe.type === "tailoring")
+    && recipe.bindsWithMaterial && /^[678]_/.test(recipe.product);
+}
+
 function rankPrices(server, types) {
   return cachedHistory(`craft-rank:${server}:${types.join(",")}`, 5 * minute, async () => {
     const catalog = await currentCraftRecipes(types);
-    const entries = catalog.entries.filter((recipe) => recipe.energy && recipe.materials.size && recipe.outputs.size);
+    const eligible = catalog.entries.filter((recipe) => !isRaidCraftedEquipment(recipe));
+    const excludedEquipment = catalog.entries.length - eligible.length;
+    const entries = eligible.filter((recipe) => recipe.energy && recipe.materials.size && recipe.outputs.size);
     const materials = [...new Set(entries.flatMap((recipe) => [...recipe.materials.keys()]))];
     const ids = [...new Set([...materials, ...entries.flatMap((recipe) => [...recipe.outputs.keys()])])];
     const [auction, shops] = await Promise.all([auctionSamples(server, ids), readNPCPrices(materials).catch(() => new Map())]);
     const rows = entries.map((recipe) => summarize(recipe, auction, shops))
       .filter(({ perEnergy }) => perEnergy !== undefined)
       .sort((a, b) => b.perEnergy - a.perEnergy || b.profit - a.profit || a.recipe.id - b.recipe.id);
-    return { rows, season: catalog.season, excluded: entries.length - rows.length, matching: catalog.entries.length, missing: catalog.missing };
+    return { rows, season: catalog.season, excluded: entries.length - rows.length,
+      matching: eligible.length, excludedEquipment, missing: catalog.missing };
   });
 }
 
@@ -279,7 +289,8 @@ async function rankReply(server, words, page) {
   if (requested.includes(undefined)) return "可筛选烹饪、制药、铸造、缝纫或梓匠。例如「成本排行 双梦 制药」。";
   const types = [...craftTypes.keys()].filter((type) => !requested.length || requested.includes(type));
   const title = requested.length ? types.map((type) => craftTypes.get(type)).join("、") : "全部制造技艺";
-  const { rows, season, excluded, matching, missing } = await rankPrices(server, types);
+  const { rows, season, excluded, matching, excludedEquipment, missing } = await rankPrices(server, types);
+  if (!matching && excludedEquipment) return `「${title}」已排除切糕装备，暂无其他当季配方可上榜。`;
   if (!matching) return `「${title}」暂未收录当季配方（配方版本 ${season}）。`;
   const { pages, slice } = pageSlice(rows, page);
   if (!rows.length) return `${server} 近 48 小时没有可计算收益的当季${title}配方。缺报价 ${excluded} 条，目录未同步 ${missing} 条。`;
@@ -294,7 +305,7 @@ async function rankReply(server, words, page) {
       detail: [`${craftTypes.get(recipe.type)} · ${recipe.energy} 精力 · 材料 ${amountLabel(cost)} · 每轮利润 ${profitLabel(profit)}`, sampled].filter(Boolean).join(" · "),
     };
   });
-  const note = "回复序号看配方成本，发 上一页 / 下一页 翻页。";
+  const note = (excludedEquipment ? "已排除切糕装备。 " : "") + "回复序号看成本，发 上一页 / 下一页 翻页。";
   return {
     text: [`【成本排行】${title} · ${tags.join(" · ")}`, ...listing.map(({ number, label, value, detail }) =>
       `${number}. ${label} · ${value} · ${detail}`), note, sources.rank].join("\n"),
